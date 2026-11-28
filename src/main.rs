@@ -3,6 +3,7 @@ use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
 use clap::{Parser, ValueEnum};
+use kronos_rs::model_uri::{self, ModelUri, Registry};
 use kronos_rs::predictor::{SeriesForecast, SeriesInput};
 use kronos_rs::{model, predictor, tokenizer};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Precision {
     F32,
     Bf16,
@@ -25,6 +26,25 @@ impl Precision {
             Precision::F32 => DType::F32,
             Precision::Bf16 => DType::BF16,
             Precision::F16 => DType::F16,
+        }
+    }
+
+    fn from_uri_quant(quant: &str) -> Result<Self> {
+        match quant {
+            "fp32" | "f32" => Ok(Precision::F32),
+            "bf16" => Ok(Precision::Bf16),
+            "fp16" | "f16" => Ok(Precision::F16),
+            _ => anyhow::bail!(
+                "unsupported quantisation '{quant}' in model URI for kronos-rs (supported: fp32, bf16, fp16)"
+            ),
+        }
+    }
+
+    fn uri_quant_if_non_default(self) -> Option<&'static str> {
+        match self {
+            Precision::F32 => None,
+            Precision::Bf16 => Some("bf16"),
+            Precision::F16 => Some("fp16"),
         }
     }
 }
@@ -78,8 +98,8 @@ struct Cli {
     #[arg(long, default_value_t = 512)]
     lookback: usize,
 
-    #[arg(long, default_value_t = 512)]
-    max_context: usize,
+    #[arg(long)]
+    max_context: Option<usize>,
 
     #[arg(long, default_value_t = 5)]
     sample_count: usize,
@@ -111,8 +131,8 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     cuda_device: usize,
 
-    #[arg(long, value_enum, default_value_t = Precision::F32)]
-    dtype: Precision,
+    #[arg(long, value_enum)]
+    dtype: Option<Precision>,
 
     #[arg(long, value_enum, default_value_t = OutputFormat::Csv)]
     format: OutputFormat,
@@ -129,11 +149,19 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     enforce_ohlc: bool,
 
-    #[arg(long, default_value = "models/tokenizer")]
-    tokenizer_dir: PathBuf,
+    /// Canonical Model URI (e.g. model:neoquasar/timeseries/core-finance-open@local)
+    #[arg(long, conflicts_with = "hf_model")]
+    model: Option<String>,
 
-    #[arg(long, default_value = "models/base")]
-    model_dir: PathBuf,
+    /// Optional Model URI registry JSON file (defaults to built-in Kronos registry)
+    #[arg(long)]
+    registry: Option<PathBuf>,
+
+    #[arg(long)]
+    tokenizer_dir: Option<PathBuf>,
+
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
 
     #[arg(long)]
     hf_tokenizer: Option<String>,
@@ -181,6 +209,8 @@ impl From<[f32; 6]> for OhlcvPoint {
 
 #[derive(Debug, Serialize)]
 struct JsonForecast {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     timestamps: Vec<String>,
     mean: Vec<OhlcvPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +269,8 @@ struct JsonlResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     forecast: Option<JsonForecast>,
@@ -289,6 +321,175 @@ fn select_device(mode: DeviceMode, cuda_ordinal: usize) -> Result<Device> {
             Ok(Device::Cpu)
         }
     }
+}
+
+struct ModelPlan {
+    pinned_uri: ModelUri,
+    hf_model_repo: String,
+    hf_tokenizer_repo: Option<String>,
+    local_model_dir: String,
+    local_tokenizer_dir: String,
+    effective_dtype: Precision,
+    effective_max_context: usize,
+    hint: Option<String>,
+}
+
+struct ResolvedRuntimeModel {
+    pinned_uri: Option<ModelUri>,
+    native_repo: Option<String>,
+    hint: Option<String>,
+    tok_cfg_path: PathBuf,
+    tok_weights_path: PathBuf,
+    base_cfg_path: PathBuf,
+    base_weights_path: PathBuf,
+    effective_dtype: Precision,
+    effective_max_context: usize,
+}
+
+fn dir_has_model_files(dir: &Path) -> bool {
+    dir.join("config.json").is_file() && dir.join("model.safetensors").is_file()
+}
+
+fn resolve_cli_model_plan(
+    uri_str: &str,
+    custom_registry: Option<&Registry>,
+    explicit_dtype: Option<Precision>,
+    explicit_max_context: Option<usize>,
+) -> Result<ModelPlan> {
+    let profile = model_uri::resolve_kronos_model(uri_str, custom_registry)?;
+    let effective_dtype = match profile.pinned_uri.quant.as_deref() {
+        Some(q) => {
+            let from_uri = Precision::from_uri_quant(q)?;
+            if let Some(d) = explicit_dtype {
+                if d != from_uri {
+                    anyhow::bail!(
+                        "--dtype {:?} conflicts with quantisation '/{q}' in Model URI '{}'",
+                        d,
+                        profile.pinned_uri
+                    );
+                }
+            }
+            from_uri
+        }
+        None => explicit_dtype.unwrap_or(Precision::F32),
+    };
+    let pinned_uri = if profile.pinned_uri.quant.is_none() {
+        profile
+            .pinned_uri
+            .with_quant(effective_dtype.uri_quant_if_non_default().map(str::to_string))
+    } else {
+        profile.pinned_uri
+    };
+    let effective_max_context = explicit_max_context.unwrap_or(profile.default_max_context);
+    Ok(ModelPlan {
+        pinned_uri,
+        hf_model_repo: profile.hf_model_repo,
+        hf_tokenizer_repo: profile.hf_tokenizer_repo,
+        local_model_dir: profile.local_model_dir,
+        local_tokenizer_dir: profile.local_tokenizer_dir,
+        effective_dtype,
+        effective_max_context,
+        hint: profile.hint,
+    })
+}
+
+fn resolve_runtime_model(cli: &Cli) -> Result<ResolvedRuntimeModel> {
+    if let Some(ref uri_str) = cli.model {
+        let custom_reg = cli
+            .registry
+            .as_deref()
+            .map(Registry::from_file)
+            .transpose()
+            .context("failed to load --registry file")?;
+        let plan = resolve_cli_model_plan(
+            uri_str,
+            custom_reg.as_ref(),
+            cli.dtype,
+            cli.max_context,
+        )?;
+
+        let local_model = Path::new(&plan.local_model_dir);
+        let (base_cfg_path, base_weights_path) = if let Some(ref dir) = cli.model_dir {
+            resolve_model_paths(dir, None)?
+        } else if dir_has_model_files(local_model) {
+            resolve_model_paths(local_model, None)?
+        } else {
+            resolve_model_paths(local_model, Some(&plan.hf_model_repo)).with_context(|| {
+                format!(
+                    "failed to resolve {} (place weights in '{}' or build with `--features hf-hub`)",
+                    plan.pinned_uri, plan.local_model_dir
+                )
+            })?
+        };
+
+        let local_tok = Path::new(&plan.local_tokenizer_dir);
+        let (tok_cfg_path, tok_weights_path) = if let Some(ref repo) = cli.hf_tokenizer {
+            resolve_model_paths(local_tok, Some(repo))?
+        } else if let Some(ref dir) = cli.tokenizer_dir {
+            resolve_model_paths(dir, None)?
+        } else if dir_has_model_files(local_tok) {
+            resolve_model_paths(local_tok, None)?
+        } else if let Some(ref repo) = plan.hf_tokenizer_repo {
+            resolve_model_paths(local_tok, Some(repo)).with_context(|| {
+                format!(
+                    "failed to resolve tokenizer for {} (place weights in '{}' or build with `--features hf-hub`)",
+                    plan.pinned_uri, plan.local_tokenizer_dir
+                )
+            })?
+        } else {
+            resolve_model_paths(Path::new("models/tokenizer"), None)?
+        };
+
+        return Ok(ResolvedRuntimeModel {
+            pinned_uri: Some(plan.pinned_uri),
+            native_repo: Some(plan.hf_model_repo),
+            hint: plan.hint,
+            tok_cfg_path,
+            tok_weights_path,
+            base_cfg_path,
+            base_weights_path,
+            effective_dtype: plan.effective_dtype,
+            effective_max_context: plan.effective_max_context,
+        });
+    }
+
+    if cli.registry.is_some() {
+        eprintln!("Note: --registry is ignored unless --model is specified");
+    }
+    let effective_dtype = cli.dtype.unwrap_or(Precision::F32);
+    let effective_max_context = cli.max_context.unwrap_or(512);
+    let tok_dir = cli
+        .tokenizer_dir
+        .as_deref()
+        .unwrap_or(Path::new("models/tokenizer"));
+    let mod_dir = cli
+        .model_dir
+        .as_deref()
+        .unwrap_or(Path::new("models/base"));
+    let (tok_cfg_path, tok_weights_path) =
+        resolve_model_paths(tok_dir, cli.hf_tokenizer.as_deref())?;
+    let (base_cfg_path, base_weights_path) =
+        resolve_model_paths(mod_dir, cli.hf_model.as_deref())?;
+    let pinned_uri = cli.hf_model.as_deref().and_then(|repo| {
+        model_uri::lookup_kronos_uri_for_hf_repo(repo, "local").map(|u| {
+            u.with_quant(
+                effective_dtype
+                    .uri_quant_if_non_default()
+                    .map(str::to_string),
+            )
+        })
+    });
+    Ok(ResolvedRuntimeModel {
+        pinned_uri,
+        native_repo: cli.hf_model.clone(),
+        hint: None,
+        tok_cfg_path,
+        tok_weights_path,
+        base_cfg_path,
+        base_weights_path,
+        effective_dtype,
+        effective_max_context,
+    })
 }
 
 fn resolve_model_paths(local_dir: &Path, hf_repo: Option<&str>) -> Result<(PathBuf, PathBuf)> {
@@ -479,6 +680,7 @@ fn build_json_forecast(
     quantiles: &[f32],
     include_std: bool,
     include_samples: bool,
+    model_uri: Option<&str>,
 ) -> Result<JsonForecast> {
     let timestamps: Vec<String> = y_dts
         .iter()
@@ -516,6 +718,7 @@ fn build_json_forecast(
         None
     };
     Ok(JsonForecast {
+        model: model_uri.map(str::to_string),
         timestamps,
         mean,
         std,
@@ -531,6 +734,7 @@ fn format_forecast(
     quantiles: &[f32],
     include_std: bool,
     include_samples: bool,
+    model_uri: Option<&str>,
 ) -> Result<String> {
     match format {
         OutputFormat::Csv => {
@@ -584,8 +788,14 @@ fn format_forecast(
             Ok(out)
         }
         OutputFormat::Json => {
-            let payload =
-                build_json_forecast(y_dts, forecast, quantiles, include_std, include_samples)?;
+            let payload = build_json_forecast(
+                y_dts,
+                forecast,
+                quantiles,
+                include_std,
+                include_samples,
+                model_uri,
+            )?;
             let mut s = serde_json::to_string_pretty(&payload)?;
             s.push('\n');
             Ok(s)
@@ -674,10 +884,11 @@ fn handle_jsonl_request(
     tok: &tokenizer::KronosTokenizer,
     base: &model::KronosModel,
     cli: &Cli,
+    effective_max_context: usize,
     device: &Device,
 ) -> Result<(JsonForecast, f64)> {
     let pred_len = req.pred_len.unwrap_or(cli.pred_len);
-    let max_context = req.max_context.unwrap_or(cli.max_context);
+    let max_context = req.max_context.unwrap_or(effective_max_context);
     let fit_context = req.fit_context.unwrap_or(cli.fit_context);
     let lookback = effective_lookback(
         req.lookback.unwrap_or(cli.lookback),
@@ -772,6 +983,7 @@ fn handle_jsonl_request(
         quantiles,
         req.include_std.unwrap_or(cli.include_std),
         req.include_samples.unwrap_or(cli.include_samples),
+        None,
     )?;
     Ok((jf, elapsed_ms))
 }
@@ -782,6 +994,8 @@ fn serve_jsonl<R: BufRead, W: Write>(
     tok: &tokenizer::KronosTokenizer,
     base: &model::KronosModel,
     cli: &Cli,
+    effective_max_context: usize,
+    resolved_model_uri: Option<&str>,
     device: &Device,
 ) -> Result<()> {
     eprintln!("kronos-rs JSONL worker ready");
@@ -795,16 +1009,25 @@ fn serve_jsonl<R: BufRead, W: Write>(
             Err(e) => JsonlResponse {
                 ok: false,
                 id: None,
+                model: resolved_model_uri.map(str::to_string),
                 elapsed_ms: None,
                 forecast: None,
                 error: Some(format!("invalid JSON request: {e}")),
             },
             Ok(req) => {
                 let req_id = req.id.clone();
-                match handle_jsonl_request(&req, tok, base, cli, device) {
+                match handle_jsonl_request(
+                    &req,
+                    tok,
+                    base,
+                    cli,
+                    effective_max_context,
+                    device,
+                ) {
                     Ok((forecast, elapsed_ms)) => JsonlResponse {
                         ok: true,
                         id: req_id,
+                        model: resolved_model_uri.map(str::to_string),
                         elapsed_ms: Some(elapsed_ms),
                         forecast: Some(forecast),
                         error: None,
@@ -812,6 +1035,7 @@ fn serve_jsonl<R: BufRead, W: Write>(
                     Err(e) => JsonlResponse {
                         ok: false,
                         id: req_id,
+                        model: resolved_model_uri.map(str::to_string),
                         elapsed_ms: None,
                         forecast: None,
                         error: Some(format!("{e:#}")),
@@ -847,36 +1071,47 @@ fn main() -> Result<()> {
         );
     }
 
+    let resolved = resolve_runtime_model(&cli)?;
     let device = select_device(cli.device, cli.cuda_device)?;
-    let model_dtype = cli.dtype.to_dtype();
+    let model_dtype = resolved.effective_dtype.to_dtype();
     if device.is_cpu() && model_dtype != DType::F32 {
         eprintln!(
             "Warning: {:?} on CPU may be slow or unsupported; prefer --dtype f32 on CPU",
             model_dtype
         );
     }
-    eprintln!("Device: {:?} | Backbone dtype: {:?}", device, model_dtype);
+    if let Some(ref uri) = resolved.pinned_uri {
+        eprintln!(
+            "Model URI: {} (native: {})",
+            uri,
+            resolved.native_repo.as_deref().unwrap_or("local")
+        );
+    }
+    if let Some(ref hint) = resolved.hint {
+        eprintln!("Note: {hint}");
+    }
+    eprintln!(
+        "Device: {:?} | Backbone dtype: {:?} | max_context: {}",
+        device, model_dtype, resolved.effective_max_context
+    );
 
-    let (tok_cfg_path, tok_weights_path) =
-        resolve_model_paths(&cli.tokenizer_dir, cli.hf_tokenizer.as_deref())?;
-    let (base_cfg_path, base_weights_path) =
-        resolve_model_paths(&cli.model_dir, cli.hf_model.as_deref())?;
+    let resolved_model_uri = resolved.pinned_uri.as_ref().map(ToString::to_string);
 
     let tok_cfg: tokenizer::TokenizerConfig = serde_json::from_str(
-        &fs::read_to_string(&tok_cfg_path)
-            .with_context(|| format!("failed to read {}", tok_cfg_path.display()))?,
+        &fs::read_to_string(&resolved.tok_cfg_path)
+            .with_context(|| format!("failed to read {}", resolved.tok_cfg_path.display()))?,
     )?;
     let base_cfg: model::KronosConfig = serde_json::from_str(
-        &fs::read_to_string(&base_cfg_path)
-            .with_context(|| format!("failed to read {}", base_cfg_path.display()))?,
+        &fs::read_to_string(&resolved.base_cfg_path)
+            .with_context(|| format!("failed to read {}", resolved.base_cfg_path.display()))?,
     )?;
 
     // Keep tokenizer in F32 to preserve BSQ L2 normalization precision
     let vb_tok = unsafe {
-        VarBuilder::from_mmaped_safetensors(&[tok_weights_path], DType::F32, &device)?
+        VarBuilder::from_mmaped_safetensors(&[resolved.tok_weights_path], DType::F32, &device)?
     };
     let vb_base = unsafe {
-        VarBuilder::from_mmaped_safetensors(&[base_weights_path], model_dtype, &device)?
+        VarBuilder::from_mmaped_safetensors(&[resolved.base_weights_path], model_dtype, &device)?
     };
 
     let tok = tokenizer::KronosTokenizer::load(&tok_cfg, vb_tok)?;
@@ -885,12 +1120,21 @@ fn main() -> Result<()> {
     if cli.serve_jsonl {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        return serve_jsonl(stdin.lock(), stdout.lock(), &tok, &base, &cli, &device);
+        return serve_jsonl(
+            stdin.lock(),
+            stdout.lock(),
+            &tok,
+            &base,
+            &cli,
+            resolved.effective_max_context,
+            resolved_model_uri.as_deref(),
+            &device,
+        );
     }
 
     let params = predictor::PredictParams {
         pred_len: cli.pred_len,
-        max_context: cli.max_context,
+        max_context: resolved.effective_max_context,
         clip: cli.clip,
         temperature: cli.temperature,
         top_k: cli.top_k,
@@ -900,11 +1144,16 @@ fn main() -> Result<()> {
         exact_sliding_window: cli.exact_sliding_window,
     };
 
-    let lookback = effective_lookback(cli.lookback, cli.max_context, cli.pred_len, cli.fit_context)?;
+    let lookback = effective_lookback(
+        cli.lookback,
+        resolved.effective_max_context,
+        cli.pred_len,
+        cli.fit_context,
+    )?;
     if cli.fit_context && lookback != cli.lookback && !cli.serve_jsonl {
         eprintln!(
             "Note: --fit-context capped lookback from {} to {} (max_context={} - pred_len={})",
-            cli.lookback, lookback, cli.max_context, cli.pred_len
+            cli.lookback, lookback, resolved.effective_max_context, cli.pred_len
         );
     }
 
@@ -976,6 +1225,7 @@ fn main() -> Result<()> {
                         &cli.quantiles,
                         cli.include_std,
                         cli.include_samples,
+                        resolved_model_uri.as_deref(),
                     )?;
                     let out_path = out_dir.join(format!("{}_forecast.{ext}", series.stem));
                     fs::write(&out_path, rendered)?;
@@ -1033,6 +1283,7 @@ fn main() -> Result<()> {
         &cli.quantiles,
         cli.include_std,
         cli.include_samples,
+        resolved_model_uri.as_deref(),
     )?;
 
     match cli.output {
@@ -1157,25 +1408,49 @@ mod tests {
             ],
         };
 
-        let default_csv = format_forecast(&y_dts, &forecast, OutputFormat::Csv, &[], false, false)?;
+        let default_csv =
+            format_forecast(&y_dts, &forecast, OutputFormat::Csv, &[], false, false, None)?;
         let lines: Vec<&str> = default_csv.lines().collect();
         assert_eq!(lines[0], "timestamps,open,high,low,close,volume,amount");
         assert!(lines[1].starts_with("2025-01-01 09:30:00,10.000000,"));
 
-        let rich_csv =
-            format_forecast(&y_dts, &forecast, OutputFormat::Csv, &[0.1, 0.9], true, false)?;
+        let rich_csv = format_forecast(
+            &y_dts,
+            &forecast,
+            OutputFormat::Csv,
+            &[0.1, 0.9],
+            true,
+            false,
+            None,
+        )?;
         let rich_header = rich_csv.lines().next().unwrap();
         assert!(rich_header.contains("open_std"));
         assert!(rich_header.contains("close_p10"));
         assert!(rich_header.contains("close_p90"));
 
-        let json_str =
-            format_forecast(&y_dts, &forecast, OutputFormat::Json, &[0.5], true, true)?;
+        let json_str = format_forecast(
+            &y_dts,
+            &forecast,
+            OutputFormat::Json,
+            &[0.5],
+            true,
+            true,
+            Some("model:neoquasar/timeseries/core-finance-open:1@local"),
+        )?;
         let parsed: serde_json::Value = serde_json::from_str(&json_str)?;
+        assert_eq!(
+            parsed["model"],
+            "model:neoquasar/timeseries/core-finance-open:1@local"
+        );
         assert_eq!(parsed["timestamps"][0], "2025-01-01 09:30:00");
         assert!(parsed["std"].is_array());
         assert!(parsed["quantiles"]["p50"].is_array());
         assert_eq!(parsed["samples"].as_array().unwrap().len(), 2);
+
+        let json_no_model =
+            format_forecast(&y_dts, &forecast, OutputFormat::Json, &[], false, false, None)?;
+        let parsed_no_model: serde_json::Value = serde_json::from_str(&json_no_model)?;
+        assert!(parsed_no_model.get("model").is_none());
         Ok(())
     }
 
@@ -1197,6 +1472,7 @@ mod tests {
         let resp = JsonlResponse {
             ok: false,
             id: Some(serde_json::json!("req-42")),
+            model: None,
             elapsed_ms: None,
             forecast: None,
             error: Some("bad input".to_string()),
@@ -1204,8 +1480,66 @@ mod tests {
         let line = serde_json::to_string(&resp)?;
         assert!(line.contains("\"ok\":false"));
         assert!(line.contains("\"id\":\"req-42\""));
+        assert!(!line.contains("\"model\""));
         assert!(line.contains("\"error\":\"bad input\""));
         assert!(!line.contains("\"forecast\""));
+
+        let resp_with_model = JsonlResponse {
+            ok: false,
+            id: Some(serde_json::json!(1)),
+            model: Some("model:neoquasar/timeseries/core-finance-open:1@local".to_string()),
+            elapsed_ms: None,
+            forecast: None,
+            error: Some("err".to_string()),
+        };
+        let line2 = serde_json::to_string(&resp_with_model)?;
+        assert!(line2.contains("\"model\":\"model:neoquasar/timeseries/core-finance-open:1@local\""));
+        Ok(())
+    }
+
+    #[test]
+    fn model_uri_plan_resolves_dtype_and_max_context() -> Result<()> {
+        let mini = resolve_cli_model_plan(
+            "model:neoquasar/timeseries/nano-finance-open/bf16@local",
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(
+            mini.pinned_uri.to_string(),
+            "model:neoquasar/timeseries/nano-finance-open/bf16:1@local"
+        );
+        assert_eq!(mini.effective_dtype, Precision::Bf16);
+        assert_eq!(mini.effective_max_context, 2048);
+
+        let base_override = resolve_cli_model_plan(
+            "model:neoquasar/timeseries/core-finance-open@local",
+            None,
+            Some(Precision::F16),
+            Some(256),
+        )?;
+        assert_eq!(
+            base_override.pinned_uri.to_string(),
+            "model:neoquasar/timeseries/core-finance-open/fp16:1@local"
+        );
+        assert_eq!(base_override.effective_dtype, Precision::F16);
+        assert_eq!(base_override.effective_max_context, 256);
+
+        assert!(resolve_cli_model_plan(
+            "model:neoquasar/timeseries/core-finance-open/bf16@local",
+            None,
+            Some(Precision::F32),
+            None,
+        )
+        .is_err());
+
+        assert!(resolve_cli_model_plan(
+            "model:neoquasar/timeseries/core-finance-open/q4@local",
+            None,
+            None,
+            None,
+        )
+        .is_err());
         Ok(())
     }
 

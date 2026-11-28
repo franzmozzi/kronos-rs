@@ -2,6 +2,11 @@
 
 Standalone Rust inference engine for the [**Kronos**](https://github.com/shiyu-coder/Kronos) financial time-series foundation model, built on [Candle](https://github.com/huggingface/candle) and validated against the official PyTorch reference implementation.
 
+> [!NOTE]
+> **Model URI ([modeluri.org](https://modeluri.org/))**
+>
+> `kronos-rs` is a reference Rust implementation of [Model URI](https://modeluri.org/), an open standard I initiated for canonical AI model identifiers. Read the working draft in [modeluri/spec](https://github.com/modeluri/spec), open an issue if you find a real model that breaks it, and [sign the moratorium](https://modeluri.org/#moratorium) (or add yourself to [SIGNATORIES.md](https://github.com/modeluri/spec/blob/main/SIGNATORIES.md)) if you want publishers and tooling to adopt it.
+
 ## Design Goal: Scenario Forecasting Engine for Always-On Trading Bots
 
 `kronos-rs` is **not** a trading bot itself — it is a standalone **probabilistic scenario forecasting engine (inference sidecar)** built to support an always-on trading bot. It generates forward OHLCV price/volume trajectories, quantile bands (`--quantiles`), and uncertainty estimates (`--include-std`, `--include-samples`) over `--serve-jsonl` or CLI, while leaving signal rules, risk management, and order execution to the host bot.
@@ -64,15 +69,44 @@ cargo build --release --features "metal,hf-hub"
 
 Official pretrained Kronos checkpoints and model cards on Hugging Face ([NeoQuasar](https://huggingface.co/NeoQuasar)):
 
-| Model | Tokenizer | Params | `max_context` | Notes |
-| :--- | :--- | :---: | :---: | :--- |
-| [`NeoQuasar/Kronos-base`](https://huggingface.co/NeoQuasar/Kronos-base) | [`NeoQuasar/Kronos-Tokenizer-base`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base) | 102.3M | `512` | Best accuracy; used in all main benchmarks below |
-| [`NeoQuasar/Kronos-small`](https://huggingface.co/NeoQuasar/Kronos-small) | [`NeoQuasar/Kronos-Tokenizer-base`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base) | 24.7M | `512` | Faster & lighter CPU/VPS alternative |
-| [`NeoQuasar/Kronos-mini`](https://huggingface.co/NeoQuasar/Kronos-mini) | [`NeoQuasar/Kronos-Tokenizer-2k`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-2k) | 4.1M | `2048` | Ultra-lightweight; longer context (`--max-context 2048`) |
+| Model | Model URI (`modeluri.org`) | Tokenizer | Params | `max_context` | Notes |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| [`NeoQuasar/Kronos-base`](https://huggingface.co/NeoQuasar/Kronos-base) | `model:neoquasar/timeseries/core-finance-open:1@local` | [`NeoQuasar/Kronos-Tokenizer-base`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base) | 102.3M | `512` | Best accuracy; used in all main benchmarks below |
+| [`NeoQuasar/Kronos-small`](https://huggingface.co/NeoQuasar/Kronos-small) | `model:neoquasar/timeseries/light-finance-open:1@local` | [`NeoQuasar/Kronos-Tokenizer-base`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base) | 24.7M | `512` | Faster & lighter CPU/VPS alternative |
+| [`NeoQuasar/Kronos-mini`](https://huggingface.co/NeoQuasar/Kronos-mini) | `model:neoquasar/timeseries/nano-finance-open:1@local` | [`NeoQuasar/Kronos-Tokenizer-2k`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-2k) | 4.1M | `2048` | Ultra-lightweight; longer context (`--max-context 2048`) |
 
 > See [BENCHMARKS_MODELS.md](BENCHMARKS_MODELS.md) for head-to-head GPU/VPS benchmarks (`Kronos-base` vs `Kronos-small` vs `Kronos-mini`), memory footprints, and selection trade-offs.
 
-### Option A: Automatic download via `--features hf-hub` (zero Python)
+### Option A: Canonical Model URI (`--model`, [modeluri.org](https://modeluri.org/))
+
+`kronos-rs` implements the [Model URI](https://modeluri.org/) specification ([spec](https://github.com/modeluri/spec), Working Draft `0.2.0` + proposed `timeseries` scope toward `0.3.0`) as a zero-dependency Rust parser, validator, and resolver (`kronos_rs::model_uri`).
+
+Passing `--model` automatically resolves the backbone, its paired tokenizer, the model's `max_context` (`512` or `2048`), and optional runtime precision (`/bf16`, `/fp16`, `/fp32`), checking local `models/<tier>` weights first and falling back to Hugging Face Hub when built with `--features hf-hub`:
+
+```bash
+# Everyday default (unversioned -> resolves to pinned :1, auto-pairs Kronos-Tokenizer-base)
+./target/release/kronos-rs \
+  --model model:neoquasar/timeseries/core-finance-open@local \
+  --input data/ohlcv.csv \
+  --lookback 400 \
+  --pred-len 24
+
+# Ultra-lightweight long-context checkpoint in BF16 (auto-sets max_context=2048 and dtype=bf16)
+./target/release/kronos-rs \
+  --model model:neoquasar/timeseries/nano-finance-open/bf16:1@edge \
+  --input data/ohlcv.csv \
+  --pred-len 24
+
+# Custom registry JSON file (same schema as modeluri/spec registry.json)
+./target/release/kronos-rs \
+  --registry path/to/registry.json \
+  --model model:neoquasar/timeseries/light-finance-open@local \
+  --input data/ohlcv.csv
+```
+
+> Both `--format json` and `--serve-jsonl` emit the resolved pinned Model URI in the `"model"` field alongside stderr logs (so unversioned configuration URIs stay reproducible in logs and downstream pipelines).
+
+### Option B: Native Hugging Face IDs via `--features hf-hub` (zero Python)
 
 When built with `--features hf-hub` (or `"cuda,hf-hub"`), `kronos-rs` fetches `config.json` and `model.safetensors` directly from Hugging Face Hub and caches them locally in `~/.cache/huggingface/hub` (override with `HF_HOME=/path/to/cache`, or set `HF_TOKEN` if needed):
 
@@ -88,7 +122,7 @@ When built with `--features hf-hub` (or `"cuda,hf-hub"`), `kronos-rs` fetches `c
 
 > Works identically with `--input`, `--batch-dir`, and `--serve-jsonl`. On subsequent runs, the cached files are reused offline.
 
-### Option B: Manual download into `models/` (zero Python, ideal for minimal VPS builds)
+### Option C: Manual download into `models/` (zero Python, ideal for minimal VPS builds)
 
 If you prefer a minimal binary without `--features hf-hub` (e.g., on a lean CPU VPS), download `config.json` and `model.safetensors` directly into `models/` (or pass custom paths with `--tokenizer-dir` and `--model-dir`):
 
@@ -180,10 +214,10 @@ Example request (either `input_path` or inline `candles`):
 {"id":1,"input_path":"data/ohlcv.csv","lookback":400,"pred_len":24,"sample_count":1,"temperature":0,"quantiles":[0.1,0.9],"enforce_ohlc":true}
 ```
 
-Example response:
+Example response (includes `"model"` with the pinned Model URI when resolved via `--model` or a recognized `--hf-model`):
 
 ```json
-{"ok":true,"id":1,"elapsed_ms":100.36,"forecast":{"timestamps":[...],"mean":[...],"quantiles":{"p10":[...],"p90":[...]}}}
+{"ok":true,"id":1,"model":"model:neoquasar/timeseries/core-finance-open:1@local","elapsed_ms":100.36,"forecast":{"timestamps":[...],"mean":[...],"quantiles":{"p10":[...],"p90":[...]}}}
 ```
 
 ### Key CLI Flags
@@ -198,7 +232,7 @@ Example response:
 | `--future-timestamps <PATH>` | inferred | Explicit future timestamps file (plain lines or CSV) |
 | `--pred-len <N>` | `24` | Number of future candles to forecast |
 | `--lookback <N>` | `512` | Trailing historical candles to keep (`0` = all) |
-| `--max-context <N>` | `512` | Model context window size |
+| `--max-context <N>` | `512` *(or `2048` for `nano`)* | Model context window size |
 | `--sample-count <N>` | `5` | Number of Monte Carlo trajectories |
 | `-T, --temperature <F32>` | `1.0` | Sampling temperature (`0` = greedy) |
 | `--top-k <N>` | `0` | Top-k filtering (`0` = disabled; takes precedence over `--top-p`) |
@@ -208,8 +242,10 @@ Example response:
 | `--exact-sliding-window` | `false` | Recompute exact window beyond `max_context` (matches PyTorch) |
 | `--device <MODE>` | `auto` | `auto`, `cpu`, `cuda`, or `metal` |
 | `--cuda-device <ID>` | `0` | CUDA device ordinal |
-| `--dtype <DTYPE>` | `f32` | Backbone precision: `f32`, `bf16`, or `f16` |
+| `--dtype <DTYPE>` | `f32` *(or URI quant)* | Backbone precision: `f32`, `bf16`, or `f16` |
 | `--serve-jsonl` | `false` | Optional persistent JSONL worker reading `stdin` and writing `stdout` |
+| `--model <URI>` | — | Canonical Model URI (e.g. `model:neoquasar/timeseries/core-finance-open@local`) |
+| `--registry <PATH>` | built-in | Custom Model URI `registry.json` file |
 | `--hf-tokenizer <REPO>` | — | HuggingFace repo ID for tokenizer (requires `--features hf-hub`) |
 | `--hf-model <REPO>` | — | HuggingFace repo ID for backbone (requires `--features hf-hub`) |
 | `--format <FMT>` | `csv` | Output format: `csv` or `json` |
@@ -300,6 +336,13 @@ let params = PredictParams {
 let forecast = predict_detailed(&tok, &model, &x_raw, &x_stamps, &y_stamps, &params, &device)?;
 let p10 = forecast.quantile(0.1)?;
 let p90 = forecast.quantile(0.9)?;
+
+// Model URI parsing & resolution (modeluri.org)
+let resolved = kronos_rs::model_uri::resolve_kronos_model(
+    "model:neoquasar/timeseries/core-finance-open@local",
+    None,
+)?;
+assert_eq!(resolved.hf_model_repo, "NeoQuasar/Kronos-base");
 ```
 
 ## Testing & Validation
@@ -348,4 +391,4 @@ Kernel-enforced cgroup v2 simulation of a 2 GiB VPS with `512 MiB` reserved for 
 - **Upstream Model & Reference**: Built for the [**Kronos**](https://github.com/shiyu-coder/Kronos) financial time-series foundation model, with pretrained weights and model cards published by [NeoQuasar on Hugging Face](https://huggingface.co/NeoQuasar).
 - **License**: Free and open-source software released under the **MIT License** (matching the upstream Kronos codebase and pretrained checkpoints).
 
-> **Disclaimer — Use at Your Own Risk**: `kronos-rs` is provided *"as is"*, without warranty of any kind, express or implied. Nothing in this repository constitutes financial, investment, or trading advice. Any trading bot logic, strategy rules, risk controls, order execution, and financial decisions built on top of `kronos-rs` are solely your own responsibility; the authors and contributors assume **no liability** for any financial losses, bugs, or damages arising from its use.
+> **Disclaimer (use at your own risk)**: `kronos-rs` is provided "as is", without warranty of any kind, express or implied. Nothing in this repository constitutes financial, investment, or trading advice. Any trading bot logic, strategy rules, risk controls, order execution, and financial decisions built on top of `kronos-rs` are solely your own responsibility; I assume **no liability** for any financial losses, bugs, or damages arising from its use.
