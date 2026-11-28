@@ -5,7 +5,7 @@ Standalone Rust inference engine for the [**Kronos**](https://github.com/shiyu-c
 > [!NOTE]
 > **Model URI ([modeluri.org](https://modeluri.org/))**
 >
-> `kronos-rs` is a reference Rust implementation of [Model URI](https://modeluri.org/), an open standard I initiated for canonical AI model identifiers. Read the working draft in [modeluri/spec](https://github.com/modeluri/spec), open an issue if you find a real model that breaks it, and [sign the moratorium](https://modeluri.org/#moratorium) (or add yourself to [SIGNATORIES.md](https://github.com/modeluri/spec/blob/main/SIGNATORIES.md)) if you want publishers and tooling to adopt it.
+> `kronos-rs` is a reference Rust implementation of [Model URI](https://modeluri.org/), an open standard I initiated for canonical AI model identifiers. Read the working draft and details in [modeluri/spec](https://github.com/modeluri/spec), open an issue if you find a real model that breaks it, and sign the moratorium with a pull request to [SIGNATORIES.md](https://github.com/modeluri/spec/blob/main/SIGNATORIES.md) if you want publishers and tooling to adopt it.
 
 ## Design Goal: Scenario Forecasting Engine for Always-On Trading Bots
 
