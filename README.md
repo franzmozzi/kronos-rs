@@ -2,12 +2,14 @@
 
 Standalone Rust inference engine for the **Kronos** financial time-series foundation model, built on [Candle](https://github.com/huggingface/candle) and validated against the official PyTorch reference implementation.
 
-## Design Goal: Always-On Trading Bot on a 1 vCPU / 2 GB RAM VPS
+## Design Goal: Scenario Forecasting Engine for Always-On Trading Bots
 
-`kronos-rs` is built primarily to run **24/7 inside a single, low-cost 1 vCPU / 2 GiB RAM Linux VPS** (with **zero swap**) powering an always-on trading bot — as a single static binary with no Python/PyTorch/CUDA runtime required — while also scaling up to multi-core CPUs and CUDA/Metal GPUs when available.
+`kronos-rs` is **not** a trading bot itself — it is a standalone **probabilistic scenario forecasting engine (inference sidecar)** built to support an always-on trading bot. It generates forward OHLCV price/volume trajectories, quantile bands (`--quantiles`), and uncertainty estimates (`--include-std`, `--include-samples`) over `--serve-jsonl` or CLI, while leaving signal rules, risk management, and order execution to the host bot.
 
-- **Fits comfortably under 2 GiB RAM (0 swap)**: Under kernel-enforced `MemoryMax=1536M` (reserving `512 MiB` for Debian + `systemd` + trading-bot orchestration), `kronos-rs` peaks at `~781–855 MiB` cgroup memory in `F32` (`~378 MiB` in `BF16`) with `0.00 MiB` steady-state memory drift in `--serve-jsonl` daemon mode.
-- **Fast enough for live bars on 1 vCPU**: `1.51 s` (`F32` greedy, `s=1`) and `2.36 s` (`F32` stochastic `s=5` for quantile bands) vs `19.9 s` / `96.5 s` for PyTorch under identical `1 vCPU / 1536 MiB` limits (**13.2x–40.9x** speedup).
+It is engineered primarily to run **24/7 on an inexpensive CPU-only Linux VPS** as a single binary with no Python, PyTorch, or CUDA runtime required — while also scaling up to multi-core CPUs and CUDA/Metal GPUs when available.
+
+- **Runs even at a 1 vCPU / 2 GiB RAM floor (0 swap)**: Under kernel-enforced `MemoryMax=1536M` (leaving `512 MiB` for Debian + `systemd` + trading-bot logic), `kronos-rs` peaks at `~781–855 MiB` cgroup memory in `F32` (`~378 MiB` in `BF16`) with `0.00 MiB` steady-state memory drift in `--serve-jsonl` daemon mode, delivering `1.51 s` (`s=1`) and `2.36 s` (`s=5`) vs `19.9 s` / `96.5 s` for PyTorch (**13.2x–40.9x** speedup).
+- **2 vCores / 4 GiB RAM is the price/performance sweet spot**: Single-worker CPU scaling peaks at `RAYON_NUM_THREADS=2` (`1.20 s` greedy `s=1`, `1.87 s` quantile `s=5`), or lets you pin `kronos-rs` to 1 thread while keeping a dedicated second vCore free for WebSockets and order execution.
 - **Predictable cold starts for cron bots**: `1.75 s` end-to-end (`606 MiB` cgroup peak) vs `21.25 s` for PyTorch.
 
 ## Features
@@ -26,28 +28,85 @@ Standalone Rust inference engine for the **Kronos** financial time-series founda
   - Quantiles (`--quantiles 0.1,0.5,0.9`), population standard deviation (`--include-std`), full sample trajectories (`--include-samples`), CSV/JSON output (`--format csv|json`), and optional `--enforce-ohlc` consistency post-processing.
   - Explicit `--future-timestamps` CSV support or median historical interval inference.
 
-## Requirements & Build
+## Setup & Build
 
-- Rust toolchain (`edition = "2024"`)
-- Optional: NVIDIA CUDA toolkit for GPU acceleration
+### Prerequisites
+
+- **Rust toolchain** (`edition = "2024"`, `rustc >= 1.85`):
+  ```bash
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+- **Git** (and `pkg-config` + `libssl-dev` on Debian/Ubuntu if enabling `--features hf-hub`)
+- **Optional**: NVIDIA CUDA toolkit (`nvcc`) for `--features cuda`, or Apple Xcode Command Line Tools for `--features metal`
+
+### Build Commands
 
 ```bash
-# CPU-only release build
+git clone https://github.com/franzmozzi/kronos-rs.git
+cd kronos-rs
+
+# CPU-only release build (minimal static-style binary, local models/ directory)
 cargo build --release
 
-# CUDA release build
+# CPU + built-in Hugging Face Hub downloader (--hf-model / --hf-tokenizer)
+cargo build --release --features hf-hub
+
+# NVIDIA CUDA release build (local models or + hf-hub)
 cargo build --release --features cuda
-
-# Apple Silicon Metal build (macOS)
-cargo build --release --features metal
-
-# Optional HuggingFace Hub model download support
 cargo build --release --features "cuda,hf-hub"
+
+# Apple Silicon Metal release build (macOS, local models or + hf-hub)
+cargo build --release --features metal
+cargo build --release --features "metal,hf-hub"
 ```
 
-## Model Layout
+## Models & Hugging Face Download
 
-Place the Kronos tokenizer and base model files under `models/` (or pass `--tokenizer-dir` and `--model-dir`):
+Official pretrained Kronos checkpoints on Hugging Face (`NeoQuasar`):
+
+| Model | Tokenizer | Params | `max_context` | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| `NeoQuasar/Kronos-base` | `NeoQuasar/Kronos-Tokenizer-base` | 102.3M | `512` | Best accuracy; used in all benchmarks below |
+| `NeoQuasar/Kronos-small` | `NeoQuasar/Kronos-Tokenizer-base` | 24.7M | `512` | Faster & lighter CPU/VPS alternative |
+| `NeoQuasar/Kronos-mini` | `NeoQuasar/Kronos-Tokenizer-2k` | 4.1M | `2048` | Ultra-lightweight; longer context (`--max-context 2048`) |
+
+### Option A: Automatic download via `--features hf-hub` (zero Python)
+
+When built with `--features hf-hub` (or `"cuda,hf-hub"`), `kronos-rs` fetches `config.json` and `model.safetensors` directly from Hugging Face Hub and caches them locally in `~/.cache/huggingface/hub` (override with `HF_HOME=/path/to/cache`, or set `HF_TOKEN` if needed):
+
+```bash
+./target/release/kronos-rs \
+  --hf-tokenizer NeoQuasar/Kronos-Tokenizer-base \
+  --hf-model NeoQuasar/Kronos-base \
+  --input data/ohlcv.csv \
+  --lookback 400 \
+  --pred-len 24 \
+  --device cpu --dtype f32
+```
+
+> Works identically with `--input`, `--batch-dir`, and `--serve-jsonl`. On subsequent runs, the cached files are reused offline.
+
+### Option B: Manual download into `models/` (zero Python, ideal for minimal VPS builds)
+
+If you prefer a minimal binary without `--features hf-hub` (e.g., on a lean CPU VPS), download `config.json` and `model.safetensors` directly into `models/` (or pass custom paths with `--tokenizer-dir` and `--model-dir`):
+
+```bash
+mkdir -p models/tokenizer models/base
+
+# Tokenizer (NeoQuasar/Kronos-Tokenizer-base)
+curl -fL -o models/tokenizer/config.json \
+  https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base/resolve/main/config.json
+curl -fL -o models/tokenizer/model.safetensors \
+  https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base/resolve/main/model.safetensors
+
+# Backbone (NeoQuasar/Kronos-base — swap for Kronos-small if preferred)
+curl -fL -o models/base/config.json \
+  https://huggingface.co/NeoQuasar/Kronos-base/resolve/main/config.json
+curl -fL -o models/base/model.safetensors \
+  https://huggingface.co/NeoQuasar/Kronos-base/resolve/main/model.safetensors
+```
+
+Expected local directory layout:
 
 ```text
 models/
@@ -157,47 +216,52 @@ Example response:
 | `--include-samples` | `false` | Include all trajectories (JSON output only) |
 | `--enforce-ohlc` | `false` | Enforce `high >= max(O,C)`, `low <= min(O,C)`, `vol/amt >= 0` |
 
-### Deploying on a 1 vCPU / 2 GB RAM VPS
+### Deploying on a Low-Cost CPU VPS
 
-For a 24/7 trading bot on a constrained VPS, run `kronos-rs` as a persistent `--serve-jsonl` worker pinned to `RAYON_NUM_THREADS=1`:
+For a 24/7 trading bot on a budget CPU VPS, run `kronos-rs` as a persistent `--serve-jsonl` worker and cap Rayon threads to `1` or `2` (`RAYON_NUM_THREADS=1` on 1-vCPU hosts or when reserving a core for the bot; `RAYON_NUM_THREADS=2` for fastest single-worker latency on 2+ vCores):
 
 ```bash
-# Recommended F32 daemon (exact PyTorch parity, ~634 MiB steady RSS, ~855 MiB cgroup peak)
+# Recommended F32 daemon (exact PyTorch parity, ~634–791 MiB steady RSS, ~781–855 MiB cgroup peak)
+RAYON_NUM_THREADS=2 ./target/release/kronos-rs --serve-jsonl --device cpu --dtype f32
+
+# 1-vCPU / core-isolated mode (leaves a second core uncontended for WebSockets & order routing)
 RAYON_NUM_THREADS=1 ./target/release/kronos-rs --serve-jsonl --device cpu --dtype f32
 
 # Ultra-low-RAM BF16 option (~431 MiB steady RSS, ~378 MiB cgroup peak; CPU BF16 trades F32 precision)
 RAYON_NUM_THREADS=1 ./target/release/kronos-rs --serve-jsonl --device cpu --dtype bf16
 ```
 
-Minimal `systemd` service unit enforcing the 2 GiB VPS memory budget (`512 MiB` reserved for OS + bot):
+Minimal `systemd` service unit (example capping inference memory at `1536M` with zero swap so the OS and bot orchestration always keep headroom):
 
 ```ini
 [Service]
-Environment="RAYON_NUM_THREADS=1"
+Environment="RAYON_NUM_THREADS=2"   # use 1 on 1-vCPU hosts or to keep core 2 free for the bot
 ExecStart=/opt/kronos/kronos-rs --serve-jsonl --device cpu --dtype f32
 MemoryMax=1536M
 MemorySwapMax=0
-CPUQuota=100%
 Restart=always
 ```
 
-**Why this works reliably on 1 vCPU / 2 GiB RAM:**
-- **`RAYON_NUM_THREADS=1` beats multi-threading on single-series CPU**: Pinning Rayon to 1 thread avoids cross-core thread-pool synchronization overhead (`1.51 s` warm / `1.75 s` cold on 1 core vs `2.57 s` warm / `2.56 s` cold unrestricted across 32 threads on hybrid P+E cores).
-- **Memory headroom (0 swap)**: With `F32` (`~634–791 MiB` steady RSS, `~781–855 MiB` cgroup peak), over `680–750 MiB` stays free inside `1536M` (leaving `>1.1 GiB` total headroom on a 2 GiB VPS). Using `BF16` drops cgroup peak to `378 MiB`, though CPU `BF16` diverges from `F32` (`3.77e-01` max rel diff vs `2.25e-06` in `F32`).
-- **Bar-interval duty cycle & cloud vCPU scaling**: The local `taskset -c 0` benchmark runs on one logical core of an `i9-13900HX`. On a typical shared cloud VPS vCPU (EPYC/Xeon), expect roughly **1.3–2.0×** longer latency (`~2.0–4.7 s` per forecast) — still **< 2%** CPU duty cycle on 5m, 15m, or 1h trading bars (`< 8%` even on 1m bars).
+**Why small thread counts win on CPU:**
+- **`RAYON_NUM_THREADS=1..2` beats unrestricted multi-threading on single-series CPU**: Pinning Rayon to 1–2 threads avoids cross-core thread-pool synchronization overhead (`1.20 s` at 2T and `1.51 s` at 1T warm vs `2.57 s` unrestricted across 32 threads on hybrid P+E cores).
+- **Memory headroom (0 swap)**: With `F32` (`~634–791 MiB` steady RSS, `~781–855 MiB` cgroup peak), `kronos-rs` fits comfortably even inside a 2 GiB VPS (`MemoryMax=1536M`) and has generous room for databases/monitoring on 4+ GiB plans. Using `BF16` drops cgroup peak to `378 MiB`, though CPU `BF16` diverges from `F32` (`3.77e-01` max rel diff vs `2.25e-06` in `F32`).
+- **Bar-interval duty cycle & cloud vCPU scaling**: The local `taskset` benchmark runs on `i9-13900HX` P-cores. On a typical shared cloud VPS vCPU (EPYC/Xeon), expect roughly **1.3–2.0×** longer latency (`~1.6–4.7 s` per forecast) — still **< 2%** CPU duty cycle on 5m, 15m, or 1h trading bars (`< 8%` even on 1m bars).
 
 #### VPS Sizing & Thread Tuning (OVH Reference Tiers)
 
 Measured warm `--serve-jsonl` (`F32`, `lb=400, p=24`) pinned to 1, 2, 4, and 8 physical P-cores with `RAYON_NUM_THREADS=N` (see [Section 5.3 of BENCHMARKS.md](BENCHMARKS.md#53-multi-vcore-thread-scaling--ovh-vps-tier-mapping-kronos-rs-f32-lb400-p24)):
 
-| OVH Tier (Specs / Base Price) | `s=1` p50 (1T..NT) | `s=5` p50 (1T..NT) | Optimal Worker Topology | Recommended Trading-Bot Workload |
+| OVH Tier (Specs / Base Price) | `s=1` p50 (`1T..NT`) | `s=5` p50 (`1T..NT`) | Optimal Worker Topology | Recommended Trading-Bot Workload |
 | :--- | :---: | :---: | :--- | :--- |
-| **Value** (1 vCore, 2–4 GB, 5.80 €/mo) | **1534.5 ms** (`1T`) | **2441.8 ms** (`1T`) | `1 × --serve-jsonl` (`RAYON_NUM_THREADS=1`, `Nice=10`) | 1–5 tickers on 5m–1h bars (1–2 on 1m) |
-| **Essential** (2 vCores, 4–8 GB, 9.60 €/mo) | **1198.8 ms** (`2T`) | **1872.8 ms** (`2T`) | `1 × 2T` (min latency) or `1 × 1T` + 1 core for bot/DB | Best price/isolation balance; zero exchange WS jitter |
+| **Value** (1 vCore, 2–4 GB, 5.80 €/mo) | **1534.5 ms** (`1T`) | **2441.8 ms** (`1T`) | `1 × --serve-jsonl` (`RAYON_NUM_THREADS=1`, `Nice=10`) | Minimum viable floor: 1–5 tickers on 5m–1h bars |
+| **Essential *(Sweet Spot)*** (2 vCores, 4–8 GB, 9.60 €/mo) | **1198.8 ms** (`2T`) | **1872.8 ms** (`2T`) | `1 × 2T` (min latency) or `1 × 1T` + 1 dedicated core for bot/DB | **Best price/performance**: hits the `2T` sweet spot or eliminates WS/order jitter |
 | **Comfort** (4 vCores, 4–16 GB, 14.02 €/mo) | **1103.2 ms** (`4T`) | **1858.6 ms** (`4T`) | `2 × 2T` or `3–4 × 1T` parallel workers *(avoid `4T` on 1 worker)* | Horizontal multi-ticker fan-out on 1m–15m bars |
 | **Elite** (8 vCores, 8–32 GB, 29.32 €/mo) | **1160.8 ms** (`8T`) | **2725.7 ms** (`8T`) | `4 × 2T` or `6–8 × 1T` parallel workers *(avoid `8T` on 1 worker)* | Large portfolios (20+ tickers on 1m) & backtesting |
 
-> **`RAYON_NUM_THREADS=2` is the single-worker sweet spot**: giving 4–8 threads to one worker yields virtually no gain (`s=1`) or regresses (`s=5`: `2725.7 ms` vs `1872.8 ms` at 2T) due to Rayon pool overhead. On 4–8 vCore VPS tiers, scale horizontally with multiple `1–2`-thread `--serve-jsonl` workers sharing read-only `mmap` model weights in kernel page cache.
+> **Why OVH Essential (2 vCores, 4–8 GB, 9.60 €/mo) is the price/performance sweet spot:**
+> - **Peak single-worker efficiency**: `RAYON_NUM_THREADS=2` cuts `s=1` / `s=5` latency by **22–23%** over `1T` (`1198.8 ms` / `1872.8 ms`), whereas 4–8 threads on a single worker yield negligible gains (`s=1`) or regress (`s=5`: `2725.7 ms` at `8T`) due to Rayon pool overhead.
+> - **Zero inference-vs-bot contention**: For only `+3.80 €/mo` over Value, you can either run `2T` for minimum latency or pin `kronos-rs` to `1T` and keep a second vCore + `4 GiB` RAM completely free for exchange WebSockets, order execution, and Postgres/Redis.
+> - **4–8 vCore tiers only pay off horizontally**: Moving to Comfort/Elite only helps if your bot fans out across multiple independent `1–2`-thread `--serve-jsonl` workers in parallel (which share read-only `mmap` model weights in kernel page cache).
 
 ## Library Usage
 
