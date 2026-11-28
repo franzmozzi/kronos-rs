@@ -1,6 +1,6 @@
 # kronos-rs
 
-Standalone Rust inference engine for the **Kronos** financial time-series foundation model, built on [Candle](https://github.com/huggingface/candle) and validated against the official PyTorch reference implementation.
+Standalone Rust inference engine for the [**Kronos**](https://github.com/shiyu-coder/Kronos) financial time-series foundation model, built on [Candle](https://github.com/huggingface/candle) and validated against the official PyTorch reference implementation.
 
 ## Design Goal: Scenario Forecasting Engine for Always-On Trading Bots
 
@@ -62,13 +62,15 @@ cargo build --release --features "metal,hf-hub"
 
 ## Models & Hugging Face Download
 
-Official pretrained Kronos checkpoints on Hugging Face (`NeoQuasar`):
+Official pretrained Kronos checkpoints and model cards on Hugging Face ([NeoQuasar](https://huggingface.co/NeoQuasar)):
 
 | Model | Tokenizer | Params | `max_context` | Notes |
 | :--- | :--- | :---: | :---: | :--- |
-| `NeoQuasar/Kronos-base` | `NeoQuasar/Kronos-Tokenizer-base` | 102.3M | `512` | Best accuracy; used in all benchmarks below |
-| `NeoQuasar/Kronos-small` | `NeoQuasar/Kronos-Tokenizer-base` | 24.7M | `512` | Faster & lighter CPU/VPS alternative |
-| `NeoQuasar/Kronos-mini` | `NeoQuasar/Kronos-Tokenizer-2k` | 4.1M | `2048` | Ultra-lightweight; longer context (`--max-context 2048`) |
+| [`NeoQuasar/Kronos-base`](https://huggingface.co/NeoQuasar/Kronos-base) | [`NeoQuasar/Kronos-Tokenizer-base`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base) | 102.3M | `512` | Best accuracy; used in all main benchmarks below |
+| [`NeoQuasar/Kronos-small`](https://huggingface.co/NeoQuasar/Kronos-small) | [`NeoQuasar/Kronos-Tokenizer-base`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base) | 24.7M | `512` | Faster & lighter CPU/VPS alternative |
+| [`NeoQuasar/Kronos-mini`](https://huggingface.co/NeoQuasar/Kronos-mini) | [`NeoQuasar/Kronos-Tokenizer-2k`](https://huggingface.co/NeoQuasar/Kronos-Tokenizer-2k) | 4.1M | `2048` | Ultra-lightweight; longer context (`--max-context 2048`) |
+
+> See [BENCHMARKS_MODELS.md](BENCHMARKS_MODELS.md) for head-to-head GPU/VPS benchmarks (`Kronos-base` vs `Kronos-small` vs `Kronos-mini`), memory footprints, and selection trade-offs.
 
 ### Option A: Automatic download via `--features hf-hub` (zero Python)
 
@@ -316,7 +318,7 @@ python scripts/test_regression.py
 
 ### Benchmarks (`kronos-rs` vs PyTorch Reference)
 
-Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GiB) & **Intel Core i9-13900HX** (32 threads). Each predicted candle emits **2 hierarchical BSQ tokens** (`s1` + `s2`), so `tok/s = 2 × batch_size × sample_count × pred_len / (p50_ms / 1000)`. Full methodology, `p95` latencies, utilization, cold-start CLI numbers, and parity checks are in [BENCHMARKS.md](BENCHMARKS.md) (raw data in [benchmarks/results.json](benchmarks/results.json)).
+Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GiB) & **Intel Core i9-13900HX** (32 threads) using `Kronos-base`. Each predicted candle emits **2 hierarchical BSQ tokens** (`s1` + `s2`), so `tok/s = 2 × batch_size × sample_count × pred_len / (p50_ms / 1000)`. Full methodology, `p95` latencies, utilization, cold-start CLI numbers, and parity checks are in [BENCHMARKS.md](BENCHMARKS.md) (raw data in [benchmarks/results.json](benchmarks/results.json)). For `Kronos-small` and `Kronos-mini` comparisons and trade-offs, see [BENCHMARKS_MODELS.md](BENCHMARKS_MODELS.md).
 
 | Scenario | Rust p50 | PyTorch p50 | Rust Tok/s | PyTorch Tok/s | Speedup | Rust / PyTorch RAM | Rust / PyTorch VRAM Δ | Energy (J/inf) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
@@ -340,3 +342,10 @@ Kernel-enforced cgroup v2 simulation of a 2 GiB VPS with `512 MiB` reserved for 
 | Daemon BF16 Low-RAM (`s=1`, `--serve-jsonl`) | **2148.8 ms** | 19915.1 ms *(F32)* | **22.3** | 2.4 *(F32)* | **9.27x** | 378 / 1188 MiB | 786 / 1271 MiB |
 | Daemon F32 Stoch Quantile (`s=5`, `--serve-jsonl`) | **2359.5 ms** | 96461.9 ms | **101.7** | 2.5 | **40.88x** | 781 / 887 MiB | 976 / 1272 MiB |
 | One-Shot Cron F32 (`s=1`, CLI cold start) | **1753.8 ms** | 21245.6 ms | **27.4** | 2.3 | **12.11x** | 606 / 710 MiB | 976 / 1251 MiB |
+
+## Credits, License & Disclaimer
+
+- **Upstream Model & Reference**: Built for the [**Kronos**](https://github.com/shiyu-coder/Kronos) financial time-series foundation model, with pretrained weights and model cards published by [NeoQuasar on Hugging Face](https://huggingface.co/NeoQuasar).
+- **License**: Free and open-source software released under the **MIT License** (matching the upstream Kronos codebase and pretrained checkpoints).
+
+> **Disclaimer — Use at Your Own Risk**: `kronos-rs` is provided *"as is"*, without warranty of any kind, express or implied. Nothing in this repository constitutes financial, investment, or trading advice. Any trading bot logic, strategy rules, risk controls, order execution, and financial decisions built on top of `kronos-rs` are solely your own responsibility; the authors and contributors assume **no liability** for any financial losses, bugs, or damages arising from its use.

@@ -398,14 +398,17 @@ def run_pytorch_worker(cfg: dict[str, Any]) -> None:
             torch.cuda.manual_seed_all(seed)
 
     df, x_ts, y_ts = prepare_inputs(lookback, pred_len)
-    tok = KronosTokenizer.from_pretrained(str(ROOT / "models/tokenizer")).eval().float()
-    base = Kronos.from_pretrained(str(ROOT / "models/base")).eval()
+    tok_ref = cfg.get("tokenizer_ref") or str(ROOT / "models/tokenizer")
+    model_ref = cfg.get("model_ref") or str(ROOT / "models/base")
+    max_context = int(cfg.get("max_context", 512))
+    tok = KronosTokenizer.from_pretrained(tok_ref).eval().float()
+    base = Kronos.from_pretrained(model_ref).eval()
     if dtype_str == "bf16":
         base = base.to(torch.bfloat16)
     else:
         base = base.float()
 
-    pred = KronosPredictor(base, tok, device=device_str, max_context=512, clip=5)
+    pred = KronosPredictor(base, tok, device=device_str, max_context=max_context, clip=5)
     is_cuda = device_str.startswith("cuda")
 
     def invoke() -> Any:
@@ -639,11 +642,20 @@ def run_rust_warm_scenario(
     vps_mem_limit: str | None = None,
     cpuset: str | None = None,
     thread_count: int | None = None,
+    hf_tokenizer: str | None = None,
+    hf_model: str | None = None,
+    max_context: int | None = None,
 ) -> tuple[dict[str, Any], Any]:
     is_gpu = device == "cuda"
     idle = nvml.measure_idle() if (is_gpu and nvml is not None) else None
 
     cmd = [str(RUST_BIN), "--serve-jsonl", "--device", device, "--dtype", dtype]
+    if hf_tokenizer is not None:
+        cmd.extend(["--hf-tokenizer", hf_tokenizer])
+    if hf_model is not None:
+        cmd.extend(["--hf-model", hf_model])
+    if max_context is not None:
+        cmd.extend(["--max-context", str(max_context)])
     env = None
     if vps_mem_limit is not None:
         cmd = vps_wrap_cmd(cmd, vps_mem_limit)
@@ -1249,6 +1261,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append(f"Generated: `{meta['timestamp_utc']}` | Commit: `{meta['git_commit']}`")
     lines.append("")
+    lines.append("> Looking for `Kronos-base` vs `Kronos-small` vs `Kronos-mini`? See [BENCHMARKS_MODELS.md](BENCHMARKS_MODELS.md).")
+    lines.append("")
     lines.append("## 1. Environment & Methodology")
     lines.append("")
     lines.append("### Hardware & Software Stack")
@@ -1455,12 +1469,19 @@ def render_markdown(report: dict[str, Any]) -> str:
     # Section 7: Reproducibility
     lines.append("## 7. Reproducibility")
     lines.append("")
-    lines.append("```bash")
-    lines.append("# 1. Build kronos-rs with CUDA")
-    lines.append("PATH=/usr/local/cuda/bin:$PATH cargo build --release --features cuda")
+    lines.append("Requires a Python 3.10+ virtual environment with PyTorch (CUDA build for GPU runs) and the upstream Kronos reference (`torch`, `numpy`, `pandas`, `einops`, `huggingface_hub`, `safetensors`, `tqdm`):")
     lines.append("")
-    lines.append("# 2. Run the benchmark suite using the whisperx Python environment")
-    lines.append("~/miniconda3/envs/whisperx/bin/python scripts/benchmark_compare.py \\")
+    lines.append("```bash")
+    lines.append("# 1. Build kronos-rs (with CUDA for GPU benchmarks)")
+    lines.append("cargo build --release --features cuda")
+    lines.append("")
+    lines.append("# 2. Clone the official Kronos reference & create a Python venv")
+    lines.append("git clone https://github.com/shiyu-coder/Kronos scripts/Kronos_ref")
+    lines.append("python3 -m venv .venv && source .venv/bin/activate")
+    lines.append("pip install torch numpy pandas einops huggingface_hub safetensors tqdm")
+    lines.append("")
+    lines.append("# 3. Run the benchmark suite")
+    lines.append("python scripts/benchmark_compare.py \\")
     lines.append("  --output-json benchmarks/results.json \\")
     lines.append("  --output-md BENCHMARKS.md")
     lines.append("```")
@@ -1777,17 +1798,520 @@ def run_only_vcore_scaling(output_json: Path, output_md: Path) -> None:
     print(f"\nUpdated {output_json} and {output_md} with vcore_scaling")
 
 
+def resolve_model_disk_info(spec: dict[str, Any]) -> dict[str, Any]:
+    from huggingface_hub import hf_hub_download
+
+    if spec.get("local_only"):
+        tok_dir = ROOT / "models/tokenizer"
+        mod_dir = ROOT / "models/base"
+        tok_cfg_p = tok_dir / "config.json"
+        tok_wt_p = tok_dir / "model.safetensors"
+        mod_cfg_p = mod_dir / "config.json"
+        mod_wt_p = mod_dir / "model.safetensors"
+    else:
+        tok_cfg_p = Path(hf_hub_download(spec["hf_tokenizer"], "config.json"))
+        tok_wt_p = Path(hf_hub_download(spec["hf_tokenizer"], "model.safetensors"))
+        mod_cfg_p = Path(hf_hub_download(spec["hf_model"], "config.json"))
+        mod_wt_p = Path(hf_hub_download(spec["hf_model"], "model.safetensors"))
+
+    tok_bytes = tok_cfg_p.stat().st_size + tok_wt_p.stat().st_size
+    mod_bytes = mod_cfg_p.stat().st_size + mod_wt_p.stat().st_size
+    mod_cfg = json.loads(mod_cfg_p.read_text())
+    tok_cfg = json.loads(tok_cfg_p.read_text())
+    return {
+        "model_config": mod_cfg,
+        "tokenizer_config": tok_cfg,
+        "tokenizer_mib": round(tok_bytes / (1024.0 * 1024.0), 1),
+        "backbone_mib": round(mod_bytes / (1024.0 * 1024.0), 1),
+        "total_disk_mib": round((tok_bytes + mod_bytes) / (1024.0 * 1024.0), 1),
+    }
+
+
+def eval_rolling_windows(
+    spec: dict[str, Any],
+    lookback: int,
+    max_context: int,
+    n_windows: int = 5,
+    pred_len: int = 24,
+) -> dict[str, Any]:
+    """Run Rust greedy F32 forecast across non-overlapping held-out windows on regression_input.csv."""
+    df_full = pd.read_csv(CSV_PATH)
+    total_rows = len(df_full)
+
+    cmd = [str(RUST_BIN), "--serve-jsonl", "--device", "cpu", "--dtype", "f32", "--max-context", str(max_context)]
+    if spec.get("hf_tokenizer"):
+        cmd.extend(["--hf-tokenizer", spec["hf_tokenizer"]])
+    if spec.get("hf_model"):
+        cmd.extend(["--hf-model", spec["hf_model"]])
+
+    env = os.environ.copy()
+    env.update(VPS_ENV_OVERRIDES)
+    proc = subprocess.Popen(
+        cmd, cwd=str(ROOT), env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    while True:
+        line = proc.stderr.readline()
+        if not line:
+            raise RuntimeError(f"eval worker exited early: {proc.stderr.read()}")
+        if "JSONL worker ready" in line:
+            break
+
+    preds_per_win: list[np.ndarray] = []
+    actuals_per_win: list[np.ndarray] = []
+    dir_hits = 0
+    try:
+        for w in range(n_windows):
+            gt_end = total_rows - pred_len * (n_windows - 1 - w)
+            gt_start = gt_end - pred_len
+            hist_start = gt_start - lookback
+            if hist_start < 0:
+                raise ValueError(f"Not enough rows ({total_rows}) for lookback={lookback}")
+            hist_df = df_full.iloc[hist_start:gt_start]
+            gt_df = df_full.iloc[gt_start:gt_end]
+
+            candles = [
+                {
+                    "timestamp": str(r["timestamps"]),
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "volume": float(r["volume"]),
+                    "amount": float(r["amount"]),
+                }
+                for _, r in hist_df.iterrows()
+            ]
+            req = {
+                "id": w,
+                "candles": candles,
+                "future_timestamps": [str(ts) for ts in gt_df["timestamps"].tolist()],
+                "pred_len": pred_len,
+                "lookback": lookback,
+                "max_context": max_context,
+                "sample_count": 1,
+                "temperature": 0.0,
+            }
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline())
+            if not resp.get("ok"):
+                raise RuntimeError(f"eval error: {resp.get('error')}")
+            pred_close = np.array([row["close"] for row in resp["forecast"]["mean"]], dtype=np.float64)
+            gt_close = gt_df["close"].to_numpy(dtype=np.float64)
+            last_hist_close = float(hist_df["close"].iloc[-1])
+
+            preds_per_win.append(pred_close)
+            actuals_per_win.append(gt_close)
+            if (pred_close[-1] - last_hist_close) * (gt_close[-1] - last_hist_close) > 0:
+                dir_hits += 1
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+
+    all_pred = np.concatenate(preds_per_win)
+    all_act = np.concatenate(actuals_per_win)
+    mae = float(np.mean(np.abs(all_pred - all_act)))
+    mape_pct = float(np.mean(np.abs(all_pred - all_act) / np.maximum(np.abs(all_act), 1e-8)) * 100.0)
+    return {
+        "windows": n_windows,
+        "lookback": lookback,
+        "close_mae": round(mae, 5),
+        "close_mape_pct": round(mape_pct, 3),
+        "dir_hits": dir_hits,
+        "dir_accuracy_pct": round(100.0 * dir_hits / n_windows, 1),
+        "pred_closes": [float(x) for x in all_pred],
+    }
+
+
+def render_models_markdown(report: dict[str, Any]) -> str:
+    meta = report["metadata"]
+    models = report["models"]
+    long_ctx = report["long_context_mini"]
+    forecast_eval = report["forecast_eval"]
+
+    lines: list[str] = []
+    lines.append("# Kronos Model Comparison: `Kronos-base` vs `Kronos-small` vs `Kronos-mini`")
+    lines.append("")
+    lines.append(f"Generated: `{meta['timestamp_utc']}` | Commit: `{meta['git_commit']}`")
+    lines.append("")
+    lines.append(
+        "Head-to-head benchmark of all three official public Kronos checkpoints (`NeoQuasar`) running through `kronos-rs` (`--features \"cuda,hf-hub\"`) "
+        "and the official PyTorch reference (`scripts/Kronos_ref`), following the same MLPerf Inference / Power & cgroup v2 methodology documented in "
+        "[BENCHMARKS.md](BENCHMARKS.md)."
+    )
+    lines.append("")
+
+    # 1. Specs & Footprint
+    lines.append("## 1. Model Specifications & Footprint (`F32`, `lb=400, pred_len=24`)")
+    lines.append("")
+    lines.append("| Model | Tokenizer | Params | Arch (`L / D / H`) | `max_context` | Disk (Tok+Model) | GPU VRAM Δ (`s=1`) | VPS 1-vCPU Steady RSS (`s=1`) | VPS 1-vCPU Cgroup Peak (`s=1`) |")
+    lines.append("| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: |")
+    for m in models:
+        cfg = m["disk"]["model_config"]
+        arch = f"{cfg['n_layers']}L / {cfg['d_model']}d / {cfg['n_heads']}H"
+        gpu_vram = m["gpu_s1"]["rust"]["vram_delta_peak_mib"]
+        vps_rss = m["vps_1vcpu_s1"]["rust"]["ram_median_mib"]
+        vps_cg = m["vps_1vcpu_s1"]["rust"]["cgroup_peak_mib"]
+        lines.append(
+            f"| **{m['name']}** | `{m['tokenizer_label']}` | {m['params']} | {arch} | `{m['max_context']}` | "
+            f"{m['disk']['total_disk_mib']:.1f} MiB | {gpu_vram:.1f} MiB | {vps_rss:.1f} MiB | **{vps_cg:.1f} MiB** |"
+        )
+    lines.append("")
+
+    # 2. GPU Performance & Energy
+    lines.append("## 2. GPU Performance, Energy & Parity (RTX 4060 Laptop GPU, `F32`, `lb=400, p=24`)")
+    lines.append("")
+    lines.append("| Model | Scenario | Rust p50 (ms) | PyTorch p50 (ms) | Rust Tok/s | PyTorch Tok/s | Speedup | Rust / Py VRAM Δ | Rust / Py Energy (J) | Rust Tok/J | Parity (`max_rel_diff`) |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: |")
+    for m in models:
+        for scen_label, key, is_greedy in (("Greedy (`s=1`)", "gpu_s1", True), ("Stoch (`s=5`)", "gpu_s5", False)):
+            r = m[key]["rust"]
+            p = m[key]["pytorch"]
+            sp = p["p50_ms"] / r["p50_ms"]
+            par = f"`{r['max_rel_diff']:.2e}`" if is_greedy else "stochastic"
+            lines.append(
+                f"| **{m['name']}** | {scen_label} | **{r['p50_ms']:.2f}** | {p['p50_ms']:.2f} | "
+                f"**{r['tok_per_s']:.1f}** | {p['tok_per_s']:.1f} | **{sp:.2f}x** | "
+                f"{r['vram_delta_peak_mib']:.0f} / {p['vram_delta_peak_mib']:.0f} MiB | "
+                f"**{r['energy_j_per_inf']:.2f}** / {p['energy_j_per_inf']:.2f} J | {r['tok_per_joule']:.1f} | {par} |"
+            )
+    lines.append("")
+
+    # 3. VPS CPU Performance
+    lines.append("## 3. Low-Resource VPS Performance (`F32`, `lb=400, p=24`)")
+    lines.append("")
+    lines.append("### 3.1 1 vCPU / 1536 MiB / 0 Swap (`taskset -c 0`, `RAYON_NUM_THREADS=1`)")
+    lines.append("")
+    lines.append("| Model | Scenario | Rust p50 (ms) | PyTorch p50 (ms) | Rust Tok/s | Speedup | Rust Steady / Peak RSS | Rust Cgroup Peak | RAM Drift | Parity |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |")
+    for m in models:
+        for scen_label, key, is_greedy in (("Greedy (`s=1`)", "vps_1vcpu_s1", True), ("Stoch (`s=5`)", "vps_1vcpu_s5", False)):
+            r = m[key]["rust"]
+            p = m[key]["pytorch"]
+            sp = p["p50_ms"] / r["p50_ms"]
+            par = f"`{r['max_rel_diff']:.2e}`" if is_greedy else "stochastic"
+            lines.append(
+                f"| **{m['name']}** | {scen_label} | **{r['p50_ms']:.1f}** | {p['p50_ms']:.1f} | "
+                f"**{r['tok_per_s']:.1f}** | **{sp:.2f}x** | "
+                f"{r['ram_median_mib']:.0f} / {r['ram_peak_mib']:.0f} MiB | **{r['cgroup_peak_mib']:.1f} MiB** | "
+                f"{r.get('ram_drift_mib', 0):+.2f} MiB | {par} |"
+            )
+    lines.append("")
+    lines.append("### 3.2 2 vCores — OVH Essential Sweet Spot (`taskset -c 0,2`, `RAYON_NUM_THREADS=2`, `kronos-rs`)")
+    lines.append("")
+    lines.append("| Model | `s=1` p50 (ms) | `s=1` Tok/s | `s=5` p50 (ms) | `s=5` Tok/s | Steady / Peak RSS (`s=5`) |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | :---: |")
+    for m in models:
+        s1 = m["vps_2vcore_s1"]
+        s5 = m["vps_2vcore_s5"]
+        lines.append(
+            f"| **{m['name']}** | **{s1['p50_ms']:.1f}** | {s1['tok_per_s']:.1f} | "
+            f"**{s5['p50_ms']:.1f}** | {s5['tok_per_s']:.1f} | {s5['ram_median_mib']:.0f} / {s5['ram_peak_mib']:.0f} MiB |"
+        )
+    lines.append("")
+
+    # 4. Long-Context Showcase (Kronos-mini)
+    lines.append("## 4. Long-Context Showcase (`Kronos-mini`, `lb=1024, max_context=2048, pred_len=24, s=1, F32`)")
+    lines.append("")
+    lines.append("| Device | Rust p50 (ms) | PyTorch p50 (ms) | Rust Tok/s | Speedup | Rust Memory Footprint | Parity (`max_rel_diff`) |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | :--- | ---: |")
+    lc_gpu_r = long_ctx["gpu"]["rust"]
+    lc_gpu_p = long_ctx["gpu"]["pytorch"]
+    lines.append(
+        f"| GPU (CUDA) | **{lc_gpu_r['p50_ms']:.2f}** | {lc_gpu_p['p50_ms']:.2f} | **{lc_gpu_r['tok_per_s']:.1f}** | "
+        f"**{lc_gpu_p['p50_ms'] / lc_gpu_r['p50_ms']:.2f}x** | VRAM Δ `{lc_gpu_r['vram_delta_peak_mib']:.1f} MiB` | `{lc_gpu_r['max_rel_diff']:.2e}` |"
+    )
+    lc_cpu_r = long_ctx["vps_1vcpu"]["rust"]
+    lc_cpu_p = long_ctx["vps_1vcpu"]["pytorch"]
+    lines.append(
+        f"| VPS 1 vCPU (`1536M`, 0 swap) | **{lc_cpu_r['p50_ms']:.1f}** | {lc_cpu_p['p50_ms']:.1f} | **{lc_cpu_r['tok_per_s']:.1f}** | "
+        f"**{lc_cpu_p['p50_ms'] / lc_cpu_r['p50_ms']:.2f}x** | Cgroup Peak `{lc_cpu_r['cgroup_peak_mib']:.1f} MiB` / Steady `{lc_cpu_r['ram_median_mib']:.1f} MiB` | `{lc_cpu_r['max_rel_diff']:.2e}` |"
+    )
+    lines.append("")
+
+    # 5. Illustrative Forecast Comparison
+    lines.append("## 5. Illustrative Held-Out Forecast Comparison (`regression_input.csv`, 5 × 24-candle windows)")
+    lines.append("")
+    lines.append(
+        "> **Methodological caveat**: Single-instrument sample (5 non-overlapping 24-candle windows on `regression_input.csv` in greedy `F32`). "
+        "Shown to illustrate prediction divergence across checkpoints, **not** as a general multi-asset accuracy benchmark."
+    )
+    lines.append("")
+    lines.append("| Model Variant | Lookback | Close MAE | Close MAPE | 24-Step Direction Hits | Mean Rel Diff vs `Kronos-base` |")
+    lines.append("| :--- | :---: | ---: | ---: | :---: | ---: |")
+    for ev in forecast_eval:
+        lines.append(
+            f"| **{ev['label']}** | `{ev['lookback']}` | {ev['close_mae']:.5f} | {ev['close_mape_pct']:.3f}% | "
+            f"{ev['dir_hits']} / {ev['windows']} ({ev['dir_accuracy_pct']:.0f}%) | {ev['diff_vs_base']} |"
+        )
+    lines.append("")
+
+    # 6. Trade-offs & Selection Guide
+    lines.append("## 6. Trade-Offs & Model Selection Guide")
+    lines.append("")
+    lines.append("| Checkpoint | Key Strengths | Trade-Offs | Best Use Case |")
+    lines.append("| :--- | :--- | :--- | :--- |")
+    lines.append(
+        "| **`Kronos-base`** (102.3M) | Highest model capacity (`12L / 832d`); strongest default signal quality | Heaviest RAM (`601–782 MiB` cgroup peak) & slowest on 1-vCPU (`1.52–2.31 s` local, `~2–4.5 s` cloud) | Primary trading engine on **OVH Essential (2 vCores / 4 GB)** or **GPU**, 1–15 assets on 5m–1h bars |"
+    )
+    lines.append(
+        "| **`Kronos-small`** (24.7M) | **`~3.0–3.4×` faster** on 1 vCPU than `base` (`441–779 ms`) with **`~2.1–2.3×` smaller** cgroup RAM (`258–365 MiB`); same `512` context & `Tokenizer-base` | Lower capacity than `base` on nuanced regimes | **Best CPU speed/capacity balance** on **OVH Value (1 vCore / 2 GB)** or multi-ticker 1m scanning |"
+    )
+    lines.append(
+        "| **`Kronos-mini`** (4.1M) | Sub-second even on 1 vCPU (`142–364 ms`), tiny footprint (`157–236 MiB`), and **`max_context=2048`** (`4×` longer lookback) | Smallest parameter count; uses `Tokenizer-2k` (`group_size=5`) | Ultra-high-frequency multi-asset screening, sub-1s 1-vCPU bots, or **long-horizon (`1024–2048` bars)** regime context |"
+    )
+    lines.append("")
+
+    # 7. Reproducibility
+    lines.append("## 7. Reproducibility")
+    lines.append("")
+    lines.append("Requires a Python 3.10+ virtual environment with PyTorch (CUDA build for GPU runs) and the upstream Kronos reference (`torch`, `numpy`, `pandas`, `einops`, `huggingface_hub`, `safetensors`, `tqdm`):")
+    lines.append("")
+    lines.append("```bash")
+    lines.append("# 1. Build kronos-rs with CUDA + Hugging Face Hub download support")
+    lines.append("cargo build --release --features \"cuda,hf-hub\"")
+    lines.append("")
+    lines.append("# 2. Clone the official Kronos reference & create a Python venv")
+    lines.append("git clone https://github.com/shiyu-coder/Kronos scripts/Kronos_ref")
+    lines.append("python3 -m venv .venv && source .venv/bin/activate")
+    lines.append("pip install torch numpy pandas einops huggingface_hub safetensors tqdm")
+    lines.append("")
+    lines.append("# 3. Run the multi-model comparison suite")
+    lines.append("python scripts/benchmark_compare.py \\")
+    lines.append("  --compare-models \\")
+    lines.append("  --models-json benchmarks/models_comparison.json \\")
+    lines.append("  --models-md BENCHMARKS_MODELS.md")
+    lines.append("```")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_models_comparison(output_json: Path, output_md: Path) -> None:
+    if not RUST_BIN.exists():
+        raise FileNotFoundError(f"Rust binary not found at {RUST_BIN}; build with --features 'cuda,hf-hub' first")
+
+    specs = [
+        {
+            "id": "base",
+            "name": "Kronos-base",
+            "params": "102.3M",
+            "max_context": 512,
+            "tokenizer_label": "Kronos-Tokenizer-base",
+            "tokenizer_ref": str(ROOT / "models/tokenizer"),
+            "model_ref": str(ROOT / "models/base"),
+            "hf_tokenizer": None,
+            "hf_model": None,
+            "local_only": True,
+        },
+        {
+            "id": "small",
+            "name": "Kronos-small",
+            "params": "24.7M",
+            "max_context": 512,
+            "tokenizer_label": "Kronos-Tokenizer-base",
+            "tokenizer_ref": "NeoQuasar/Kronos-Tokenizer-base",
+            "model_ref": "NeoQuasar/Kronos-small",
+            "hf_tokenizer": "NeoQuasar/Kronos-Tokenizer-base",
+            "hf_model": "NeoQuasar/Kronos-small",
+            "local_only": False,
+        },
+        {
+            "id": "mini",
+            "name": "Kronos-mini",
+            "params": "4.1M",
+            "max_context": 2048,
+            "tokenizer_label": "Kronos-Tokenizer-2k",
+            "tokenizer_ref": "NeoQuasar/Kronos-Tokenizer-2k",
+            "model_ref": "NeoQuasar/Kronos-mini",
+            "hf_tokenizer": "NeoQuasar/Kronos-Tokenizer-2k",
+            "hf_model": "NeoQuasar/Kronos-mini",
+            "local_only": False,
+        },
+    ]
+
+    nvml = NvmlClient(0)
+    try:
+        meta = collect_metadata()
+        model_results: list[dict[str, Any]] = []
+
+        for spec in specs:
+            print(f"\n=== Benchmarking {spec['name']} ===", flush=True)
+            disk = resolve_model_disk_info(spec)
+
+            def bench_pair(device: str, sample_count: int, greedy: bool, vps_mem: str | None, cpuset: str | None, threads: int | None, lookback: int = 400, max_ctx: int = 512, run_py: bool = True):
+                py_stats = None
+                py_greedy = None
+                if run_py:
+                    py_cfg = {
+                        "device": "cuda:0" if device == "cuda" else "cpu",
+                        "dtype": "f32",
+                        "lookback": lookback,
+                        "pred_len": 24,
+                        "sample_count": sample_count,
+                        "batch_size": 1,
+                        "greedy": greedy,
+                        "top_p": 1.0 if greedy else 0.9,
+                        "warmup": 2 if device == "cuda" else 1,
+                        "min_runs": (8 if greedy else 6) if device == "cuda" else (3 if greedy else 2),
+                        "min_duration_s": 3.0 if device == "cuda" else 0.0,
+                        "seed": 42,
+                        "single_thread": vps_mem is not None,
+                        "tokenizer_ref": spec["tokenizer_ref"],
+                        "model_ref": spec["model_ref"],
+                        "max_context": max_ctx,
+                    }
+                    py_stats, py_greedy = run_pytorch_scenario(py_cfg, nvml if device == "cuda" else None, vps_mem_limit=vps_mem)
+
+                rs_payload = {
+                    "input_path": str(CSV_PATH),
+                    "lookback": lookback,
+                    "pred_len": 24,
+                    "max_context": max_ctx,
+                    "sample_count": sample_count,
+                    "temperature": 0.0 if greedy else 1.0,
+                    "top_p": 1.0 if greedy else 0.9,
+                    "seed": 42,
+                }
+                rs_stats, rs_greedy = run_rust_warm_scenario(
+                    device, "f32", rs_payload,
+                    warmup=2 if device == "cuda" else 1,
+                    min_runs=(8 if greedy else 6) if device == "cuda" else (5 if vps_mem else 4),
+                    min_duration_s=3.0,
+                    greedy=greedy,
+                    nvml=nvml if device == "cuda" else None,
+                    vps_mem_limit=vps_mem,
+                    cpuset=cpuset,
+                    thread_count=threads,
+                    hf_tokenizer=spec["hf_tokenizer"],
+                    hf_model=spec["hf_model"],
+                    max_context=max_ctx,
+                )
+                if greedy and py_greedy is not None and rs_greedy is not None:
+                    rs_stats["max_rel_diff"] = max_rel_diff(py_greedy, rs_greedy)
+                return {"rust": rs_stats, "pytorch": py_stats}
+
+            print(f"  [GPU s=1] {spec['name']} ...", flush=True)
+            gpu_s1 = bench_pair("cuda", 1, True, None, None, None)
+            print(f"  [GPU s=5] {spec['name']} ...", flush=True)
+            gpu_s5 = bench_pair("cuda", 5, False, None, None, None)
+            print(f"  [VPS 1vCPU s=1] {spec['name']} ...", flush=True)
+            vps_1_s1 = bench_pair("cpu", 1, True, "1536M", None, None)
+            print(f"  [VPS 1vCPU s=5] {spec['name']} ...", flush=True)
+            vps_1_s5 = bench_pair("cpu", 5, False, "1536M", None, None)
+            print(f"  [VPS 2vCore s=1/s=5] {spec['name']} ...", flush=True)
+            vps_2_s1 = bench_pair("cpu", 1, True, None, "0,2", 2, run_py=False)["rust"]
+            vps_2_s5 = bench_pair("cpu", 5, False, None, "0,2", 2, run_py=False)["rust"]
+
+            model_results.append({
+                "id": spec["id"],
+                "name": spec["name"],
+                "params": spec["params"],
+                "max_context": spec["max_context"],
+                "tokenizer_label": spec["tokenizer_label"],
+                "disk": disk,
+                "gpu_s1": gpu_s1,
+                "gpu_s5": gpu_s5,
+                "vps_1vcpu_s1": vps_1_s1,
+                "vps_1vcpu_s5": vps_1_s5,
+                "vps_2vcore_s1": vps_2_s1,
+                "vps_2vcore_s5": vps_2_s5,
+            })
+
+        # Long-context showcase for Kronos-mini (lb=1024, max_context=2048)
+        mini_spec = specs[2]
+        print("\n=== Long-Context Showcase (Kronos-mini, lb=1024, max_context=2048) ===", flush=True)
+        def bench_mini_long(device: str, vps_mem: str | None):
+            py_cfg = {
+                "device": "cuda:0" if device == "cuda" else "cpu",
+                "dtype": "f32", "lookback": 1024, "pred_len": 24,
+                "sample_count": 1, "batch_size": 1, "greedy": True, "top_p": 1.0,
+                "warmup": 2 if device == "cuda" else 1,
+                "min_runs": 6 if device == "cuda" else 3,
+                "min_duration_s": 3.0 if device == "cuda" else 0.0,
+                "seed": 42, "single_thread": vps_mem is not None,
+                "tokenizer_ref": mini_spec["tokenizer_ref"],
+                "model_ref": mini_spec["model_ref"],
+                "max_context": 2048,
+            }
+            py_stats, py_greedy = run_pytorch_scenario(py_cfg, nvml if device == "cuda" else None, vps_mem_limit=vps_mem)
+            rs_payload = {
+                "input_path": str(CSV_PATH), "lookback": 1024, "pred_len": 24,
+                "max_context": 2048, "sample_count": 1, "temperature": 0.0,
+            }
+            rs_stats, rs_greedy = run_rust_warm_scenario(
+                device, "f32", rs_payload,
+                warmup=2 if device == "cuda" else 1,
+                min_runs=6 if device == "cuda" else 4,
+                min_duration_s=3.0, greedy=True,
+                nvml=nvml if device == "cuda" else None,
+                vps_mem_limit=vps_mem,
+                hf_tokenizer=mini_spec["hf_tokenizer"],
+                hf_model=mini_spec["hf_model"],
+                max_context=2048,
+            )
+            rs_stats["max_rel_diff"] = max_rel_diff(py_greedy, rs_greedy)
+            return {"rust": rs_stats, "pytorch": py_stats}
+
+        long_ctx = {
+            "gpu": bench_mini_long("cuda", None),
+            "vps_1vcpu": bench_mini_long("cpu", "1536M"),
+        }
+
+        # Illustrative 5-window held-out forecast comparison
+        print("\n=== Evaluating 5 held-out windows ===", flush=True)
+        eval_configs = [
+            (specs[0], "Kronos-base", 400, 512),
+            (specs[1], "Kronos-small", 400, 512),
+            (specs[2], "Kronos-mini", 400, 2048),
+            (specs[2], "Kronos-mini (long ctx)", 1024, 2048),
+        ]
+        forecast_eval: list[dict[str, Any]] = []
+        base_closes = None
+        for sp, label, lb, mc in eval_configs:
+            ev = eval_rolling_windows(sp, lookback=lb, max_context=mc)
+            closes = np.array(ev.pop("pred_closes"), dtype=np.float64)
+            if base_closes is None:
+                base_closes = closes
+                ev["diff_vs_base"] = "ref"
+            else:
+                rel = np.mean(np.abs(closes - base_closes) / np.maximum(np.abs(base_closes), 1e-8)) * 100.0
+                ev["diff_vs_base"] = f"{rel:.3f}%"
+            ev["label"] = label
+            forecast_eval.append(ev)
+
+        report = {
+            "metadata": meta,
+            "models": model_results,
+            "long_context_mini": long_ctx,
+            "forecast_eval": forecast_eval,
+        }
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(json.dumps(report, indent=2) + "\n")
+        output_md.write_text(render_models_markdown(report))
+        print(f"\nWrote {output_json} and {output_md}")
+    finally:
+        nvml.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="kronos-rs vs PyTorch benchmark suite")
     parser.add_argument("--output-json", type=Path, default=ROOT / "benchmarks/results.json")
     parser.add_argument("--output-md", type=Path, default=ROOT / "BENCHMARKS.md")
     parser.add_argument("--only-vps", action="store_true", help="Run only 1-vCPU/2GB VPS suite and merge into existing results JSON")
     parser.add_argument("--only-vcore-scaling", action="store_true", help="Run only 1/2/4/8 vCore scaling and merge into existing results JSON")
+    parser.add_argument("--compare-models", action="store_true", help="Run multi-model benchmark (Kronos-base vs small vs mini)")
+    parser.add_argument("--models-json", type=Path, default=ROOT / "benchmarks/models_comparison.json")
+    parser.add_argument("--models-md", type=Path, default=ROOT / "BENCHMARKS_MODELS.md")
     parser.add_argument("--worker-config", type=str, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.worker_config is not None:
         run_pytorch_worker(json.loads(args.worker_config))
+    elif args.compare_models:
+        run_models_comparison(args.models_json, args.models_md)
     elif args.only_vps:
         run_only_vps(args.output_json, args.output_md)
     elif args.only_vcore_scaling:

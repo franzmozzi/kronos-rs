@@ -2,6 +2,8 @@
 
 Generated: `2026-11-28T01:29:14.519984+00:00` | Commit: `dd83419`
 
+> Looking for `Kronos-base` vs `Kronos-small` vs `Kronos-mini`? See [BENCHMARKS_MODELS.md](BENCHMARKS_MODELS.md).
+
 ## 1. Environment & Methodology
 
 ### Hardware & Software Stack
@@ -116,12 +118,19 @@ Generated: `2026-11-28T01:29:14.519984+00:00` | Commit: `dd83419`
 
 ## 7. Reproducibility
 
-```bash
-# 1. Build kronos-rs with CUDA
-PATH=/usr/local/cuda/bin:$PATH cargo build --release --features cuda
+Requires a Python 3.10+ virtual environment with PyTorch (CUDA build for GPU runs) and the upstream Kronos reference (`torch`, `numpy`, `pandas`, `einops`, `huggingface_hub`, `safetensors`, `tqdm`):
 
-# 2. Run the benchmark suite using the whisperx Python environment
-~/miniconda3/envs/whisperx/bin/python scripts/benchmark_compare.py \
+```bash
+# 1. Build kronos-rs (with CUDA for GPU benchmarks)
+cargo build --release --features cuda
+
+# 2. Clone the official Kronos reference & create a Python venv
+git clone https://github.com/shiyu-coder/Kronos scripts/Kronos_ref
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch numpy pandas einops huggingface_hub safetensors tqdm
+
+# 3. Run the benchmark suite
+python scripts/benchmark_compare.py \
   --output-json benchmarks/results.json \
   --output-md BENCHMARKS.md
 ```
