@@ -1,6 +1,6 @@
 # Kronos Model Comparison: `Kronos-base` vs `Kronos-small` vs `Kronos-mini`
 
-Generated: `2026-11-28T02:25:19.964010+00:00` | Commit: `14d0e9f`
+Generated: `2026-11-30T09:36:33.958709+00:00` | Commit: `a4ec0e2`
 
 Head-to-head benchmark of all three official public Kronos checkpoints (`NeoQuasar`) running through `kronos-rs` (`--features "cuda,hf-hub"`) and the official PyTorch reference (`scripts/Kronos_ref`), following the same MLPerf Inference / Power & cgroup v2 methodology documented in [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -8,20 +8,20 @@ Head-to-head benchmark of all three official public Kronos checkpoints (`NeoQuas
 
 | Model | Tokenizer | Params | Arch (`L / D / H`) | `max_context` | Disk (Tok+Model) | GPU VRAM Δ (`s=1`) | VPS 1-vCPU Steady RSS (`s=1`) | VPS 1-vCPU Cgroup Peak (`s=1`) |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: |
-| **Kronos-base** | `Kronos-Tokenizer-base` | 102.3M | 12L / 832d / 16H | `512` | 405.4 MiB | 660.6 MiB | 636.3 MiB | **600.8 MiB** |
-| **Kronos-small** | `Kronos-Tokenizer-base` | 24.7M | 8L / 512d / 8H | `512` | 109.5 MiB | 308.6 MiB | 315.2 MiB | **257.9 MiB** |
-| **Kronos-mini** | `Kronos-Tokenizer-2k` | 4.1M | 4L / 256d / 4H | `2048` | 30.8 MiB | 180.6 MiB | 219.7 MiB | **157.3 MiB** |
+| **Kronos-base** | `Kronos-Tokenizer-base` | 102.3M | 12L / 832d / 16H | `512` | 405.4 MiB | 660.6 MiB | 644.3 MiB | **600.8 MiB** |
+| **Kronos-small** | `Kronos-Tokenizer-base` | 24.7M | 8L / 512d / 8H | `512` | 109.5 MiB | 308.9 MiB | 314.9 MiB | **258.0 MiB** |
+| **Kronos-mini** | `Kronos-Tokenizer-2k` | 4.1M | 4L / 256d / 4H | `2048` | 30.8 MiB | 180.6 MiB | 219.4 MiB | **157.3 MiB** |
 
 ## 2. GPU Performance, Energy & Parity (RTX 4060 Laptop GPU, `F32`, `lb=400, p=24`)
 
 | Model | Scenario | Rust p50 (ms) | PyTorch p50 (ms) | Rust Tok/s | PyTorch Tok/s | Speedup | Rust / Py VRAM Δ | Rust / Py Energy (J) | Rust Tok/J | Parity (`max_rel_diff`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: |
-| **Kronos-base** | Greedy (`s=1`) | **100.18** | 417.34 | **479.1** | 115.0 | **4.17x** | 661 / 583 MiB | **6.28** / 47.11 J | 7.6 | `9.69e-07` |
-| **Kronos-base** | Stoch (`s=5`) | **153.40** | 1765.22 | **1564.5** | 136.0 | **11.51x** | 885 / 731 MiB | **9.90** / 194.47 J | 24.2 | stochastic |
-| **Kronos-small** | Greedy (`s=1`) | **44.41** | 170.70 | **1080.9** | 281.2 | **3.84x** | 309 / 269 MiB | **2.09** / 12.54 J | 23.0 | `7.26e-07` |
-| **Kronos-small** | Stoch (`s=5`) | **79.38** | 490.17 | **3023.5** | 489.6 | **6.17x** | 405 / 355 MiB | **3.40** / 55.71 J | 70.5 | stochastic |
-| **Kronos-mini** | Greedy (`s=1`) | **23.43** | 106.56 | **2048.9** | 450.4 | **4.55x** | 181 / 179 MiB | **0.68** / 4.10 J | 71.2 | `6.72e-07` |
-| **Kronos-mini** | Stoch (`s=5`) | **48.10** | 120.63 | **4989.6** | 1989.5 | **2.51x** | 245 / 233 MiB | **1.52** / 10.57 J | 157.4 | stochastic |
+| **Kronos-base** | Greedy (`s=1`) | **98.67** | 418.37 | **486.4** | 114.7 | **4.24x** | 661 / 583 MiB | **6.29** / 47.24 J | 7.6 | `1.93e-06` |
+| **Kronos-base** | Stoch (`s=5`) | **148.82** | 1745.49 | **1612.7** | 137.5 | **11.73x** | 821 / 731 MiB | **9.45** / 197.50 J | 25.4 | stochastic |
+| **Kronos-small** | Greedy (`s=1`) | **46.74** | 171.96 | **1026.9** | 279.1 | **3.68x** | 309 / 269 MiB | **1.77** / 12.97 J | 27.1 | `1.09e-06` |
+| **Kronos-small** | Stoch (`s=5`) | **82.41** | 498.74 | **2912.2** | 481.2 | **6.05x** | 373 / 356 MiB | **3.51** / 56.99 J | 68.3 | stochastic |
+| **Kronos-mini** | Greedy (`s=1`) | **26.87** | 114.61 | **1786.2** | 418.8 | **4.27x** | 181 / 179 MiB | **0.66** / 4.22 J | 72.8 | `1.11e-06` |
+| **Kronos-mini** | Stoch (`s=5`) | **44.18** | 119.10 | **5432.3** | 2015.1 | **2.70x** | 213 / 233 MiB | **1.26** / 10.39 J | 190.4 | stochastic |
 
 ## 3. Low-Resource VPS Performance (`F32`, `lb=400, p=24`)
 
@@ -29,27 +29,27 @@ Head-to-head benchmark of all three official public Kronos checkpoints (`NeoQuas
 
 | Model | Scenario | Rust p50 (ms) | PyTorch p50 (ms) | Rust Tok/s | Speedup | Rust Steady / Peak RSS | Rust Cgroup Peak | RAM Drift | Parity |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
-| **Kronos-base** | Greedy (`s=1`) | **1517.0** | 20827.2 | **31.6** | **13.73x** | 636 / 979 MiB | **600.8 MiB** | +0.00 MiB | `2.25e-06` |
-| **Kronos-base** | Stoch (`s=5`) | **2306.8** | 98229.9 | **104.0** | **42.58x** | 794 / 979 MiB | **781.9 MiB** | +6.73 MiB | stochastic |
-| **Kronos-small** | Greedy (`s=1`) | **440.6** | 5414.1 | **108.9** | **12.29x** | 315 / 383 MiB | **257.9 MiB** | +0.00 MiB | `1.32e-06` |
-| **Kronos-small** | Stoch (`s=5`) | **779.0** | 26235.3 | **308.1** | **33.68x** | 388 / 436 MiB | **364.6 MiB** | +4.14 MiB | stochastic |
-| **Kronos-mini** | Greedy (`s=1`) | **141.9** | 993.1 | **338.3** | **7.00x** | 220 / 229 MiB | **157.3 MiB** | +0.00 MiB | `1.27e-06` |
-| **Kronos-mini** | Stoch (`s=5`) | **363.6** | 4900.2 | **660.1** | **13.48x** | 250 / 297 MiB | **225.9 MiB** | +0.00 MiB | stochastic |
+| **Kronos-base** | Greedy (`s=1`) | **1531.8** | 19595.1 | **31.3** | **12.79x** | 644 / 980 MiB | **600.8 MiB** | +0.00 MiB | `2.16e-06` |
+| **Kronos-base** | Stoch (`s=5`) | **2902.8** | 104559.7 | **82.7** | **36.02x** | 797 / 979 MiB | **740.6 MiB** | +6.73 MiB | stochastic |
+| **Kronos-small** | Greedy (`s=1`) | **438.3** | 5305.2 | **109.5** | **12.11x** | 315 / 383 MiB | **258.0 MiB** | +0.00 MiB | `2.03e-06` |
+| **Kronos-small** | Stoch (`s=5`) | **640.0** | 25690.5 | **375.0** | **40.14x** | 381 / 398 MiB | **326.5 MiB** | +4.14 MiB | stochastic |
+| **Kronos-mini** | Greedy (`s=1`) | **139.8** | 1081.8 | **343.2** | **7.74x** | 219 / 229 MiB | **157.3 MiB** | +0.00 MiB | `2.37e-06` |
+| **Kronos-mini** | Stoch (`s=5`) | **247.9** | 5108.2 | **968.2** | **20.61x** | 241 / 256 MiB | **184.6 MiB** | +0.00 MiB | stochastic |
 
 ### 3.2 2 vCores — OVH Essential Sweet Spot (`taskset -c 0,2`, `RAYON_NUM_THREADS=2`, `kronos-rs`)
 
 | Model | `s=1` p50 (ms) | `s=1` Tok/s | `s=5` p50 (ms) | `s=5` Tok/s | Steady / Peak RSS (`s=5`) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **Kronos-base** | **1103.5** | 43.5 | **1607.9** | 149.3 | 795 / 979 MiB |
-| **Kronos-small** | **393.9** | 121.9 | **610.2** | 393.3 | 389 / 436 MiB |
-| **Kronos-mini** | **136.3** | 352.1 | **296.5** | 809.5 | 242 / 298 MiB |
+| **Kronos-base** | **1450.2** | 33.1 | **1686.3** | 142.3 | 796 / 980 MiB |
+| **Kronos-small** | **425.7** | 112.7 | **537.6** | 446.4 | 387 / 398 MiB |
+| **Kronos-mini** | **181.5** | 264.5 | **290.9** | 824.9 | 242 / 257 MiB |
 
 ## 4. Long-Context Showcase (`Kronos-mini`, `lb=1024, max_context=2048, pred_len=24, s=1, F32`)
 
 | Device | Rust p50 (ms) | PyTorch p50 (ms) | Rust Tok/s | Speedup | Rust Memory Footprint | Parity (`max_rel_diff`) |
 | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| GPU (CUDA) | **40.09** | 112.74 | **1197.4** | **2.81x** | VRAM Δ `244.6 MiB` | `2.21e-06` |
-| VPS 1 vCPU (`1536M`, 0 swap) | **582.1** | 2986.0 | **82.5** | **5.13x** | Cgroup Peak `236.1 MiB` / Steady `260.2 MiB` | `3.24e-06` |
+| GPU (CUDA) | **47.71** | 135.71 | **1006.2** | **2.84x** | VRAM Δ `244.6 MiB` | `2.73e-06` |
+| VPS 1 vCPU (`1536M`, 0 swap) | **680.1** | 3535.4 | **70.6** | **5.20x** | Cgroup Peak `236.1 MiB` / Steady `259.4 MiB` | `2.20e-06` |
 
 ## 5. Illustrative Held-Out Forecast Comparison (`regression_input.csv`, 5 × 24-candle windows)
 

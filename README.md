@@ -13,9 +13,9 @@ Standalone Rust inference engine for the [**Kronos**](https://github.com/shiyu-c
 
 It is engineered primarily to run **24/7 on an inexpensive CPU-only Linux VPS** as a single binary with no Python, PyTorch, or CUDA runtime required — while also scaling up to multi-core CPUs and CUDA/Metal GPUs when available.
 
-- **Runs even at a 1 vCPU / 2 GiB RAM floor (0 swap)**: Under kernel-enforced `MemoryMax=1536M` (leaving `512 MiB` for Debian + `systemd` + trading-bot logic), `kronos-rs` peaks at `~781–855 MiB` cgroup memory in `F32` (`~378 MiB` in `BF16`) with `0.00 MiB` steady-state memory drift in `--serve-jsonl` daemon mode, delivering `1.51 s` (`s=1`) and `2.36 s` (`s=5`) vs `19.9 s` / `96.5 s` for PyTorch (**13.2x–40.9x** speedup).
-- **2 vCores / 4 GiB RAM is the price/performance sweet spot**: Single-worker CPU scaling peaks at `RAYON_NUM_THREADS=2` (`1.20 s` greedy `s=1`, `1.87 s` quantile `s=5`), or lets you pin `kronos-rs` to 1 thread while keeping a dedicated second vCore free for WebSockets and order execution.
-- **Predictable cold starts for cron bots**: `1.75 s` end-to-end (`606 MiB` cgroup peak) vs `21.25 s` for PyTorch.
+- **Runs even at a 1 vCPU / 2 GiB RAM floor (0 swap)**: Under kernel-enforced `MemoryMax=1536M` (leaving `512 MiB` for Debian + `systemd` + trading-bot logic), `kronos-rs` peaks at `~601–741 MiB` cgroup memory in `F32` (`~378 MiB` in `BF16`) with `0.00 MiB` steady-state memory drift in `--serve-jsonl` daemon mode, delivering `1.64 s` (`s=1`) and `2.55 s` (`s=5`) vs `24.2 s` / `102.5 s` for PyTorch (**14.8x–40.2x** speedup).
+- **2 vCores / 4 GiB RAM is the price/performance sweet spot**: Single-worker CPU scaling peaks at `RAYON_NUM_THREADS=2` (`1.11 s` greedy `s=1`, `1.54 s` quantile `s=5`), or lets you pin `kronos-rs` to 1 thread while keeping a dedicated second vCore free for WebSockets and order execution.
+- **Predictable cold starts for cron bots**: `2.08 s` end-to-end (`606 MiB` cgroup peak) vs `23.17 s` for PyTorch.
 
 ## Features
 
@@ -282,8 +282,8 @@ Restart=always
 ```
 
 **Why small thread counts win on CPU:**
-- **`RAYON_NUM_THREADS=1..2` beats unrestricted multi-threading on single-series CPU**: Pinning Rayon to 1–2 threads avoids cross-core thread-pool synchronization overhead (`1.20 s` at 2T and `1.51 s` at 1T warm vs `2.57 s` unrestricted across 32 threads on hybrid P+E cores).
-- **Memory headroom (0 swap)**: With `F32` (`~634–791 MiB` steady RSS, `~781–855 MiB` cgroup peak), `kronos-rs` fits comfortably even inside a 2 GiB VPS (`MemoryMax=1536M`) and has generous room for databases/monitoring on 4+ GiB plans. Using `BF16` drops cgroup peak to `378 MiB`, though CPU `BF16` diverges from `F32` (`3.77e-01` max rel diff vs `2.25e-06` in `F32`).
+- **Built-in `min(4, cores)` default + `RAYON_NUM_THREADS=1..2` tuning**: By default `kronos-rs` caps CPU threads to `min(4, available_cores)` (`1.13 s` greedy `s=1` and `1.94 s` quantile `s=5` out of the box), avoiding the 32-thread contention collapse; pinning `RAYON_NUM_THREADS=2` (or `--threads 2`) further improves `s=5` latency to `1.54 s`.
+- **Memory headroom (0 swap)**: With `F32` (`~640–797 MiB` steady RSS, `~601–741 MiB` cgroup peak), `kronos-rs` fits comfortably even inside a 2 GiB VPS (`MemoryMax=1536M`) and has generous room for databases/monitoring on 4+ GiB plans. Using `BF16` drops cgroup peak to `378 MiB`, though CPU `BF16` diverges from `F32` (`3.77e-01` max rel diff vs `2.16e-06` in `F32`).
 - **Bar-interval duty cycle & cloud vCPU scaling**: The local `taskset` benchmark runs on `i9-13900HX` P-cores. On a typical shared cloud VPS vCPU (EPYC/Xeon), expect roughly **1.3–2.0×** longer latency (`~1.6–4.7 s` per forecast) — still **< 2%** CPU duty cycle on 5m, 15m, or 1h trading bars (`< 8%` even on 1m bars).
 
 #### VPS Sizing & Thread Tuning (OVH Reference Tiers)
@@ -292,13 +292,13 @@ Measured warm `--serve-jsonl` (`F32`, `lb=400, p=24`) pinned to 1, 2, 4, and 8 p
 
 | OVH Tier (Specs / Base Price) | `s=1` p50 (`1T..NT`) | `s=5` p50 (`1T..NT`) | Optimal Worker Topology | Recommended Trading-Bot Workload |
 | :--- | :---: | :---: | :--- | :--- |
-| **Value** (1 vCore, 2–4 GB, 5.80 €/mo) | **1534.5 ms** (`1T`) | **2441.8 ms** (`1T`) | `1 × --serve-jsonl` (`RAYON_NUM_THREADS=1`, `Nice=10`) | Minimum viable floor: 1–5 tickers on 5m–1h bars |
-| **Essential *(Sweet Spot)*** (2 vCores, 4–8 GB, 9.60 €/mo) | **1198.8 ms** (`2T`) | **1872.8 ms** (`2T`) | `1 × 2T` (min latency) or `1 × 1T` + 1 dedicated core for bot/DB | **Best price/performance**: hits the `2T` sweet spot or eliminates WS/order jitter |
-| **Comfort** (4 vCores, 4–16 GB, 14.02 €/mo) | **1103.2 ms** (`4T`) | **1858.6 ms** (`4T`) | `2 × 2T` or `3–4 × 1T` parallel workers *(avoid `4T` on 1 worker)* | Horizontal multi-ticker fan-out on 1m–15m bars |
-| **Elite** (8 vCores, 8–32 GB, 29.32 €/mo) | **1160.8 ms** (`8T`) | **2725.7 ms** (`8T`) | `4 × 2T` or `6–8 × 1T` parallel workers *(avoid `8T` on 1 worker)* | Large portfolios (20+ tickers on 1m) & backtesting |
+| **Value** (1 vCore, 2–4 GB, 5.80 €/mo) | **1475.1 ms** (`1T`) | **2239.5 ms** (`1T`) | `1 × --serve-jsonl` (`RAYON_NUM_THREADS=1`, `Nice=10`) | Minimum viable floor: 1–5 tickers on 5m–1h bars |
+| **Essential *(Sweet Spot)*** (2 vCores, 4–8 GB, 9.60 €/mo) | **1107.8 ms** (`2T`) | **1538.1 ms** (`2T`) | `1 × 2T` (min latency) or `1 × 1T` + 1 dedicated core for bot/DB | **Best price/performance**: hits the `2T` sweet spot or eliminates WS/order jitter |
+| **Comfort** (4 vCores, 4–16 GB, 14.02 €/mo) | **1078.2 ms** (`4T`) | **1718.2 ms** (`4T`) | `2 × 2T` or `3–4 × 1T` parallel workers *(avoid `4T` on 1 worker)* | Horizontal multi-ticker fan-out on 1m–15m bars |
+| **Elite** (8 vCores, 8–32 GB, 29.32 €/mo) | **1178.7 ms** (`8T`) | **2521.3 ms** (`8T`) | `4 × 2T` or `6–8 × 1T` parallel workers *(avoid `8T` on 1 worker)* | Large portfolios (20+ tickers on 1m) & backtesting |
 
 > **Why OVH Essential (2 vCores, 4–8 GB, 9.60 €/mo) is the price/performance sweet spot:**
-> - **Peak single-worker efficiency**: `RAYON_NUM_THREADS=2` cuts `s=1` / `s=5` latency by **22–23%** over `1T` (`1198.8 ms` / `1872.8 ms`), whereas 4–8 threads on a single worker yield negligible gains (`s=1`) or regress (`s=5`: `2725.7 ms` at `8T`) due to Rayon pool overhead.
+> - **Peak single-worker efficiency**: `RAYON_NUM_THREADS=2` cuts `s=1` / `s=5` latency by **25–31%** over `1T` (`1107.8 ms` / `1538.1 ms`), whereas 4–8 threads on a single worker yield negligible gains (`s=1`) or regress (`s=5`: `2521.3 ms` at `8T`) due to Rayon pool overhead.
 > - **Zero inference-vs-bot contention**: For only `+3.80 €/mo` over Value, you can either run `2T` for minimum latency or pin `kronos-rs` to `1T` and keep a second vCore + `4 GiB` RAM completely free for exchange WebSockets, order execution, and Postgres/Redis.
 > - **4–8 vCore tiers only pay off horizontally**: Moving to Comfort/Elite only helps if your bot fans out across multiple independent `1–2`-thread `--serve-jsonl` workers in parallel (which share read-only `mmap` model weights in kernel page cache).
 
@@ -366,15 +366,15 @@ Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GiB) & **Intel Core i9-139
 
 | Scenario | Rust p50 | PyTorch p50 | Rust Tok/s | PyTorch Tok/s | Speedup | Rust / PyTorch RAM | Rust / PyTorch VRAM Δ | Energy (J/inf) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
-| GPU F32 Greedy (`lb=400, p=24, s=1`) | **100.4 ms** | 418.9 ms | **478.1** | 114.6 | **4.17x** | 795 / 1269 MiB | 661 / 583 MiB | **6.24** vs 47.27 J |
-| GPU F32 Stoch (`lb=400, p=24, s=5`) | **153.8 ms** | 1784.1 ms | **1560.5** | 134.5 | **11.60x** | 795 / 1270 MiB | 821 / 731 MiB | **9.95** vs 194.24 J |
-| GPU F32 Greedy (`lb=400, p=96, s=1`) | **336.3 ms** | 1880.3 ms | **570.9** | 102.1 | **5.59x** | 796 / 1270 MiB | 661 / 585 MiB | **21.48** vs 192.17 J |
-| GPU F32 Sliding (`lb=512, p=48, s=1`, rolling KV) | **196.6 ms** | 1002.1 ms | **488.4** | 95.8 | **5.10x** | 796 / 1269 MiB | 693 / 583 MiB | **12.36** vs 103.02 J |
-| GPU F32 Batch 4×5 (`lb=400, p=24`, `--batch-dir`) | **344.0 ms** | 8335.2 ms | **2790.8** | 115.2 | **24.23x** | 795 / 1270 MiB | 1845 / 1681 MiB | **17.59** vs 750.35 J |
-| GPU BF16 Stoch (`lb=400, p=24, s=5`) | **130.6 ms** | 663.3 ms | **1837.4** | 361.9 | **5.08x** | 796 / 1453 MiB | 571 / 445 MiB | **6.00** vs 57.77 J |
-| CPU F32 Greedy (`lb=400, p=24, s=1`) | **2570.1 ms** | 6358.8 ms | **18.7** | 7.6 | **2.47x** | 978 / 1269 MiB | — | — |
-| CPU F32 Stoch (`lb=400, p=24, s=5`) | **6452.1 ms** | 27490.2 ms | **37.2** | 8.7 | **4.26x** | 978 / 1270 MiB | — | — |
-| CPU F32 Greedy (`lb=400, p=96, s=1`) | **6188.8 ms** | 25301.7 ms | **31.0** | 7.6 | **4.09x** | 978 / 1270 MiB | — | — |
+| GPU F32 Greedy (`lb=400, p=24, s=1`) | **120.3 ms** | 429.9 ms | **398.9** | 111.7 | **3.57x** | 798 / 1272 MiB | 661 / 583 MiB | **7.21** vs 48.34 J |
+| GPU F32 Stoch (`lb=400, p=24, s=5`) | **162.5 ms** | 1841.5 ms | **1477.2** | 130.3 | **11.33x** | 798 / 1271 MiB | 821 / 731 MiB | **9.90** vs 188.23 J |
+| GPU F32 Greedy (`lb=400, p=96, s=1`) | **433.1 ms** | 1907.1 ms | **443.3** | 100.7 | **4.40x** | 798 / 1272 MiB | 661 / 585 MiB | **22.91** vs 189.89 J |
+| GPU F32 Sliding (`lb=512, p=48, s=1`, rolling KV) | **240.8 ms** | 1008.5 ms | **398.6** | 95.2 | **4.19x** | 798 / 1272 MiB | 693 / 583 MiB | **13.30** vs 103.68 J |
+| GPU F32 Batch 4×5 (`lb=400, p=24`, `--batch-dir`) | **338.5 ms** | 8357.3 ms | **2836.4** | 114.9 | **24.69x** | 798 / 1272 MiB | 1589 / 1689 MiB | **18.26** vs 762.25 J |
+| GPU BF16 Stoch (`lb=400, p=24, s=5`) | **116.6 ms** | 658.6 ms | **2058.8** | 364.4 | **5.65x** | 798 / 1456 MiB | 507 / 445 MiB | **5.47** vs 57.89 J |
+| CPU F32 Greedy (`lb=400, p=24, s=1`) | **1133.4 ms** | 5649.1 ms | **42.4** | 8.5 | **4.98x** | 979 / 1272 MiB | — | — |
+| CPU F32 Stoch (`lb=400, p=24, s=5`) | **1939.9 ms** | 26066.6 ms | **123.7** | 9.2 | **13.44x** | 979 / 1272 MiB | — | — |
+| CPU F32 Greedy (`lb=400, p=96, s=1`) | **3091.7 ms** | 28780.9 ms | **62.1** | 6.7 | **9.31x** | 979 / 1272 MiB | — | — |
 
 #### 1 vCPU / 2 GB RAM VPS Simulation (`MemoryMax=1536M`, `MemorySwapMax=0`, `CPUQuota=100%`, `taskset -c 0`)
 
@@ -382,10 +382,10 @@ Kernel-enforced cgroup v2 simulation of a 2 GiB VPS with `512 MiB` reserved for 
 
 | VPS Scenario (`lb=400, p=24`) | Rust p50 | PyTorch p50 | Rust Tok/s | PyTorch Tok/s | Speedup | Rust / PyTorch Cgroup Peak | Rust / PyTorch Peak RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| Daemon F32 Greedy (`s=1`, `--serve-jsonl`) | **1507.0 ms** | 19915.1 ms | **31.9** | 2.4 | **13.22x** | 855 / 1188 MiB | 976 / 1271 MiB |
-| Daemon BF16 Low-RAM (`s=1`, `--serve-jsonl`) | **2148.8 ms** | 19915.1 ms *(F32)* | **22.3** | 2.4 *(F32)* | **9.27x** | 378 / 1188 MiB | 786 / 1271 MiB |
-| Daemon F32 Stoch Quantile (`s=5`, `--serve-jsonl`) | **2359.5 ms** | 96461.9 ms | **101.7** | 2.5 | **40.88x** | 781 / 887 MiB | 976 / 1272 MiB |
-| One-Shot Cron F32 (`s=1`, CLI cold start) | **1753.8 ms** | 21245.6 ms | **27.4** | 2.3 | **12.11x** | 606 / 710 MiB | 976 / 1251 MiB |
+| Daemon F32 Greedy (`s=1`, `--serve-jsonl`) | **1637.4 ms** | 24227.2 ms | **29.3** | 2.0 | **14.80x** | 601 / 723 MiB | 980 / 1274 MiB |
+| Daemon BF16 Low-RAM (`s=1`, `--serve-jsonl`) | **2309.3 ms** | 24227.2 ms *(F32)* | **20.8** | 2.0 *(F32)* | **10.49x** | 378 / 723 MiB | 788 / 1274 MiB |
+| Daemon F32 Stoch Quantile (`s=5`, `--serve-jsonl`) | **2552.0 ms** | 102542.8 ms | **94.0** | 2.3 | **40.18x** | 741 / 868 MiB | 979 / 1274 MiB |
+| One-Shot Cron F32 (`s=1`, CLI cold start) | **2077.9 ms** | 23168.3 ms | **23.1** | 2.1 | **11.15x** | 606 / 709 MiB | 979 / 1251 MiB |
 
 ## Credits, License & Disclaimer
 
