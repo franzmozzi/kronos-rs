@@ -1,5 +1,5 @@
-use crate::layers::{CausalMaskCache, RopeCache, TransformerBlock};
-use candle_core::{D, DType, Device, Module, Result, Tensor};
+use crate::layers::{CausalMaskCache, LayerKvCache, RopeCache, TransformerBlock};
+use candle_core::{D, DType, Device, Error, Module, Result, Tensor};
 use candle_nn::{Linear, VarBuilder, linear};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -151,7 +151,7 @@ impl KronosTokenizer {
         Ok((s1_ids, s2_ids))
     }
 
-    pub fn decode(&self, s1_ids: &Tensor, s2_ids: &Tensor) -> Result<Tensor> {
+    fn embed_tokens(&self, s1_ids: &Tensor, s2_ids: &Tensor) -> Result<Tensor> {
         let (b, t) = s1_ids.dims2()?;
         let s1_vec = self
             .s1_lut
@@ -162,13 +162,97 @@ impl KronosTokenizer {
             .index_select(&s2_ids.flatten_all()?, 0)?
             .reshape((b, t, self.s2_bits))?;
         let z_q = Tensor::cat(&[&s1_vec, &s2_vec], D::Minus1)?;
+        self.post_quant_embed.forward(&z_q)
+    }
 
-        let mut h = self.post_quant_embed.forward(&z_q)?;
+    pub fn decode(&self, s1_ids: &Tensor, s2_ids: &Tensor) -> Result<Tensor> {
+        let mut h = self.embed_tokens(s1_ids, s2_ids)?;
         for block in &self.decoder {
             h = block.forward(&h, true)?;
         }
 
         self.head.forward(&h)
+    }
+
+    /// Decode `tail_s1`/`tail_s2` `(n_series * s_count, tail_len)` conditioned on an optional
+    /// shared `prefix` `(n_series, prefix_len)` without recomputing the prefix for every sample.
+    pub fn decode_tail_with_shared_prefix(
+        &self,
+        prefix: Option<(&Tensor, &Tensor)>,
+        tail_s1: &Tensor,
+        tail_s2: &Tensor,
+        s_count: usize,
+    ) -> Result<Tensor> {
+        if s_count == 0 {
+            return Err(Error::Msg("s_count must be >= 1".into()));
+        }
+        let (b_total, tail_len) = tail_s1.dims2()?;
+        let (b2, t2) = tail_s2.dims2()?;
+        if b2 != b_total || t2 != tail_len {
+            return Err(Error::Msg(format!(
+                "tail_s2 shape ({b2}, {t2}) does not match tail_s1 ({b_total}, {tail_len})"
+            )));
+        }
+
+        let Some((prefix_s1, prefix_s2)) = prefix else {
+            let mut h = self.embed_tokens(tail_s1, tail_s2)?;
+            for block in &self.decoder {
+                h = block.forward(&h, true)?;
+            }
+            return self.head.forward(&h);
+        };
+
+        let (n_series, prefix_len) = prefix_s1.dims2()?;
+        let (pb2, pt2) = prefix_s2.dims2()?;
+        if pb2 != n_series || pt2 != prefix_len {
+            return Err(Error::Msg(format!(
+                "prefix_s2 shape ({pb2}, {pt2}) does not match prefix_s1 ({n_series}, {prefix_len})"
+            )));
+        }
+        if b_total != n_series * s_count {
+            return Err(Error::Msg(format!(
+                "tail batch ({b_total}) does not match n_series ({n_series}) * s_count ({s_count})"
+            )));
+        }
+
+        if prefix_len == 0 {
+            let mut h = self.embed_tokens(tail_s1, tail_s2)?;
+            for block in &self.decoder {
+                h = block.forward(&h, true)?;
+            }
+            return self.head.forward(&h);
+        }
+
+        if s_count == 1 {
+            let s1 = Tensor::cat(&[prefix_s1, tail_s1], 1)?;
+            let s2 = Tensor::cat(&[prefix_s2, tail_s2], 1)?;
+            let mut h = self.embed_tokens(&s1, &s2)?;
+            for block in &self.decoder {
+                h = block.forward(&h, true)?;
+            }
+            let h_tail = h.narrow(1, prefix_len, tail_len)?.contiguous()?;
+            return self.head.forward(&h_tail);
+        }
+
+        let total_len = prefix_len + tail_len;
+        let mut caches: Vec<Option<LayerKvCache>> = (0..self.decoder.len()).map(|_| None).collect();
+
+        let mut h_pre = self.embed_tokens(prefix_s1, prefix_s2)?;
+        for (block, slot) in self.decoder.iter().zip(caches.iter_mut()) {
+            h_pre = block.forward_cached(&h_pre, 0, total_len, total_len, slot)?;
+        }
+        drop(h_pre);
+
+        for kv in caches.iter_mut().flatten() {
+            kv.repeat_batch(s_count, total_len)?;
+        }
+
+        let mut h_tail = self.embed_tokens(tail_s1, tail_s2)?;
+        for (block, slot) in self.decoder.iter().zip(caches.iter_mut()) {
+            h_tail = block.forward_cached(&h_tail, prefix_len, total_len, total_len, slot)?;
+        }
+
+        self.head.forward(&h_tail)
     }
 }
 

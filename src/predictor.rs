@@ -388,7 +388,9 @@ pub fn predict_batch_detailed(
     let (s1_init_t, s2_init_t) = tok.encode(&x_tensor)?;
 
     let s_count = params.sample_count;
-    let b_total = n_series * s_count;
+    let greedy_on_device = params.temperature <= 0.0 || params.top_k == 1;
+    let effective_s_count = if greedy_on_device { 1 } else { s_count };
+    let b_total = n_series * effective_s_count;
     let total_len = init_len + params.pred_len;
 
     let mut stamps_flat = Vec::with_capacity(n_series * total_len * 5);
@@ -400,12 +402,12 @@ pub fn predict_batch_detailed(
     let full_stamp = Tensor::from_vec(stamps_flat, (n_series, total_len, 5), device)?;
     let full_time_emb = model.time_emb.forward(&full_stamp)?;
     let d_model = full_time_emb.dim(2)?;
-    let decode_time_emb = if s_count == 1 {
+    let decode_time_emb = if effective_s_count == 1 {
         full_time_emb.clone()
     } else {
         full_time_emb
             .unsqueeze(1)?
-            .repeat((1, s_count, 1, 1))?
+            .repeat((1, effective_s_count, 1, 1))?
             .reshape((b_total, total_len, d_model))?
             .contiguous()?
     };
@@ -413,363 +415,214 @@ pub fn predict_batch_detailed(
     let prefill_len = init_len.min(params.max_context);
     let mut cache = model.new_cache_with_capacity(params.max_context, prefill_len + params.pred_len);
 
-    let greedy_on_device = params.temperature <= 0.0 || params.top_k == 1;
     let skip_kv_cache = params.exact_sliding_window && init_len >= params.max_context;
-
-    let (dec_s1, dec_s2, dec_len) = if greedy_on_device {
-        let mut gen_s1_steps: Vec<Tensor> = Vec::with_capacity(params.pred_len);
-        let mut gen_s2_steps: Vec<Tensor> = Vec::with_capacity(params.pred_len);
-        let mut prev_s1_t: Option<Tensor> = None;
-        let mut prev_s2_t: Option<Tensor> = None;
-        let mut win_s1_t: Option<Tensor> = None;
-        let mut win_s2_t: Option<Tensor> = None;
-
-        let expand_init = |t: &Tensor| -> Result<Tensor> {
-            if s_count == 1 {
-                Ok(t.clone())
-            } else {
-                Ok(t.unsqueeze(1)?
-                    .repeat((1, s_count, 1))?
-                    .reshape((b_total, init_len))?
-                    .contiguous()?)
-            }
-        };
-        let expand_step = |t: &Tensor| -> Result<Tensor> {
-            if s_count == 1 {
-                Ok(t.clone())
-            } else {
-                Ok(t.unsqueeze(1)?
-                    .repeat((1, s_count, 1))?
-                    .reshape((b_total, 1))?
-                    .contiguous()?)
-            }
-        };
-        let init_s1_b = expand_init(&s1_init_t)?;
-        let init_s2_b = expand_init(&s2_init_t)?;
-
-        for i in 0..params.pred_len {
-            let current_seq_len = init_len + i;
-            let (next_s1_t, next_s2_t) = if params.exact_sliding_window
-                && (current_seq_len > params.max_context || skip_kv_cache)
-            {
-                let win_len = current_seq_len.min(params.max_context);
-                let win_start = current_seq_len - win_len;
-
-                if i == 0 && skip_kv_cache {
-                    let s1_in = s1_init_t.narrow(1, win_start, win_len)?;
-                    let s2_in = s2_init_t.narrow(1, win_start, win_len)?;
-                    let t_emb_win = full_time_emb.narrow(1, win_start, win_len)?;
-                    let hidden = model.forward_backbone_with_time_emb(&s1_in, &s2_in, &t_emb_win)?;
-                    let h_last = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
-                    let s1_logits = model.decode_s1(&h_last.squeeze(1)?.contiguous()?)?;
-                    let s1_n = s1_logits.argmax(D::Minus1)?.unsqueeze(1)?;
-                    let s2_logits = model.decode_s2_last(&hidden, &h_last, &s1_n)?;
-                    let s2_n = s2_logits.argmax(D::Minus1)?.unsqueeze(1)?;
-
-                    if params.pred_len > 1 {
-                        win_s1_t = Some(
-                            init_s1_b
-                                .narrow(1, win_start, win_len)?
-                                .contiguous()?,
-                        );
-                        win_s2_t = Some(
-                            init_s2_b
-                                .narrow(1, win_start, win_len)?
-                                .contiguous()?,
-                        );
-                    }
-                    (expand_step(&s1_n)?, expand_step(&s2_n)?)
-                } else {
-                    let (cur_w1, cur_w2) = match (win_s1_t.take(), win_s2_t.take()) {
-                        (Some(w1), Some(w2)) => {
-                            let p1 = prev_s1_t.as_ref().unwrap();
-                            let p2 = prev_s2_t.as_ref().unwrap();
-                            let next_w1 = if w1.dim(1)? == params.max_context {
-                                Tensor::cat(&[&w1.narrow(1, 1, params.max_context - 1)?, p1], 1)?
-                            } else {
-                                Tensor::cat(&[&w1, p1], 1)?
-                            };
-                            let next_w2 = if w2.dim(1)? == params.max_context {
-                                Tensor::cat(&[&w2.narrow(1, 1, params.max_context - 1)?, p2], 1)?
-                            } else {
-                                Tensor::cat(&[&w2, p2], 1)?
-                            };
-                            (next_w1, next_w2)
-                        }
-                        _ => {
-                            let mut p1 = Vec::with_capacity(1 + gen_s1_steps.len());
-                            p1.push(&init_s1_b);
-                            p1.extend(gen_s1_steps.iter());
-                            let w1 = Tensor::cat(&p1, 1)?
-                                .narrow(1, win_start, win_len)?
-                                .contiguous()?;
-
-                            let mut p2 = Vec::with_capacity(1 + gen_s2_steps.len());
-                            p2.push(&init_s2_b);
-                            p2.extend(gen_s2_steps.iter());
-                            let w2 = Tensor::cat(&p2, 1)?
-                                .narrow(1, win_start, win_len)?
-                                .contiguous()?;
-                            (w1, w2)
-                        }
-                    };
-                    let t_emb_win = decode_time_emb.narrow(1, win_start, win_len)?;
-                    let hidden =
-                        model.forward_backbone_with_time_emb(&cur_w1, &cur_w2, &t_emb_win)?;
-                    let h_last = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
-                    let s1_logits = model.decode_s1(&h_last.squeeze(1)?.contiguous()?)?;
-                    let next_s1_t = s1_logits.argmax(D::Minus1)?.unsqueeze(1)?;
-                    let s2_logits = model.decode_s2_last(&hidden, &h_last, &next_s1_t)?;
-                    let next_s2_t = s2_logits.argmax(D::Minus1)?.unsqueeze(1)?;
-
-                    win_s1_t = Some(cur_w1);
-                    win_s2_t = Some(cur_w2);
-                    (next_s1_t, next_s2_t)
-                }
-            } else {
-                let h_last = if i == 0 {
-                    let ctx_start = init_len.saturating_sub(params.max_context);
-                    let win_len = init_len - ctx_start;
-                    let s1_prefill = s1_init_t.narrow(1, ctx_start, win_len)?;
-                    let s2_prefill = s2_init_t.narrow(1, ctx_start, win_len)?;
-                    let t_emb_prefill = full_time_emb.narrow(1, ctx_start, win_len)?;
-
-                    let hidden = model.forward_backbone_cached_with_time_emb(
-                        &s1_prefill,
-                        &s2_prefill,
-                        &t_emb_prefill,
-                        &mut cache,
-                    )?;
-                    let h_last_n = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
-
-                    if s_count > 1 {
-                        cache.repeat_batch(s_count)?;
-                        h_last_n
-                            .unsqueeze(1)?
-                            .repeat((1, s_count, 1, 1))?
-                            .reshape((b_total, 1, d_model))?
-                            .contiguous()?
-                    } else {
-                        h_last_n
-                    }
-                } else {
-                    let s1_step = prev_s1_t.as_ref().unwrap();
-                    let s2_step = prev_s2_t.as_ref().unwrap();
-                    let t_emb_step = decode_time_emb.narrow(1, init_len + i - 1, 1)?;
-                    model.forward_backbone_cached_with_time_emb(
-                        s1_step,
-                        s2_step,
-                        &t_emb_step,
-                        &mut cache,
-                    )?
-                };
-
-                let h_last_2d = h_last.squeeze(1)?.contiguous()?;
-                let s1_logits = model.decode_s1(&h_last_2d)?;
-                let next_s1_t = s1_logits.argmax(D::Minus1)?.unsqueeze(1)?;
-
-                let s2_logits = model.decode_s2_cached(&h_last, &next_s1_t, &cache)?;
-                let next_s2_t = s2_logits.argmax(D::Minus1)?.unsqueeze(1)?;
-                (next_s1_t, next_s2_t)
-            };
-
-            prev_s1_t = Some(next_s1_t.clone());
-            prev_s2_t = Some(next_s2_t.clone());
-            gen_s1_steps.push(next_s1_t);
-            gen_s2_steps.push(next_s2_t);
+    let expand_batch_2d = |t: &Tensor| -> Result<Tensor> {
+        if effective_s_count == 1 {
+            Ok(t.clone())
+        } else {
+            let (n, seq) = t.dims2()?;
+            Ok(t.unsqueeze(1)?
+                .repeat((1, effective_s_count, 1))?
+                .reshape((n * effective_s_count, seq))?
+                .contiguous()?)
         }
-
-        let ctx_start = total_len.saturating_sub(params.max_context);
-        let dec_len = total_len - ctx_start;
-
-        let mut s1_parts = Vec::with_capacity(1 + gen_s1_steps.len());
-        s1_parts.push(&init_s1_b);
-        s1_parts.extend(gen_s1_steps.iter());
-        let full_s1 = Tensor::cat(&s1_parts, 1)?;
-
-        let mut s2_parts = Vec::with_capacity(1 + gen_s2_steps.len());
-        s2_parts.push(&init_s2_b);
-        s2_parts.extend(gen_s2_steps.iter());
-        let full_s2 = Tensor::cat(&s2_parts, 1)?;
-
-        (
-            full_s1.narrow(1, ctx_start, dec_len)?.contiguous()?,
-            full_s2.narrow(1, ctx_start, dec_len)?.contiguous()?,
-            dec_len,
-        )
-    } else {
-        let s1_init_rows = s1_init_t.to_vec2::<u32>()?;
-        let s2_init_rows = s2_init_t.to_vec2::<u32>()?;
-
-        let mut all_s1 = Vec::with_capacity(b_total);
-        let mut all_s2 = Vec::with_capacity(b_total);
-        for n in 0..n_series {
-            for _ in 0..s_count {
-                let mut v1 = Vec::with_capacity(total_len);
-                v1.extend_from_slice(&s1_init_rows[n]);
-                all_s1.push(v1);
-
-                let mut v2 = Vec::with_capacity(total_len);
-                v2.extend_from_slice(&s2_init_rows[n]);
-                all_s2.push(v2);
-            }
+    };
+    let expand_batch_3d = |t: &Tensor| -> Result<Tensor> {
+        if effective_s_count == 1 {
+            Ok(t.clone())
+        } else {
+            let (n, seq, d) = t.dims3()?;
+            Ok(t.unsqueeze(1)?
+                .repeat((1, effective_s_count, 1, 1))?
+                .reshape((n * effective_s_count, seq, d))?
+                .contiguous()?)
         }
-
-        let mut rng = match params.seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_os_rng(),
-        };
-
-        let mut prev_s1: Vec<u32> = Vec::new();
-        let mut prev_s2: Vec<u32> = Vec::new();
-
-        for i in 0..params.pred_len {
-            let current_seq_len = init_len + i;
-            let (next_s1, next_s2) = if params.exact_sliding_window
-                && (current_seq_len > params.max_context || skip_kv_cache)
-            {
-                let win_len = current_seq_len.min(params.max_context);
-                let win_start = current_seq_len - win_len;
-                let mut s1_win_flat = Vec::with_capacity(b_total * win_len);
-                let mut s2_win_flat = Vec::with_capacity(b_total * win_len);
-                for idx in 0..b_total {
-                    s1_win_flat.extend_from_slice(&all_s1[idx][win_start..current_seq_len]);
-                    s2_win_flat.extend_from_slice(&all_s2[idx][win_start..current_seq_len]);
-                }
-                let s1_win = Tensor::from_vec(s1_win_flat, (b_total, win_len), device)?;
-                let s2_win = Tensor::from_vec(s2_win_flat, (b_total, win_len), device)?;
-                let t_emb_win = decode_time_emb.narrow(1, win_start, win_len)?;
-
-                let hidden = model.forward_backbone_with_time_emb(&s1_win, &s2_win, &t_emb_win)?;
-                let h_last = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
-                let h_last_2d = h_last.squeeze(1)?.contiguous()?;
-                let s1_logits = model.decode_s1(&h_last_2d)?;
-                let next_s1 = sample_batch(
-                    &s1_logits,
-                    params.temperature,
-                    params.top_k,
-                    params.top_p,
-                    &mut rng,
-                )?;
-
-                let s1_last = Tensor::from_vec(next_s1.clone(), (b_total, 1), device)?;
-                let s2_logits = model.decode_s2_last(&hidden, &h_last, &s1_last)?;
-                let next_s2 = sample_batch(
-                    &s2_logits,
-                    params.temperature,
-                    params.top_k,
-                    params.top_p,
-                    &mut rng,
-                )?;
-                (next_s1, next_s2)
-            } else {
-                let h_last = if i == 0 {
-                    // Prefill shared history once per series (N, win_len), then expand KV cache across S samples
-                    let ctx_start = init_len.saturating_sub(params.max_context);
-                    let win_len = init_len - ctx_start;
-
-                    let mut s1_pre_flat = Vec::with_capacity(n_series * win_len);
-                    let mut s2_pre_flat = Vec::with_capacity(n_series * win_len);
-                    for n in 0..n_series {
-                        s1_pre_flat.extend_from_slice(&s1_init_rows[n][ctx_start..init_len]);
-                        s2_pre_flat.extend_from_slice(&s2_init_rows[n][ctx_start..init_len]);
-                    }
-                    let s1_prefill = Tensor::from_vec(s1_pre_flat, (n_series, win_len), device)?;
-                    let s2_prefill = Tensor::from_vec(s2_pre_flat, (n_series, win_len), device)?;
-                    let t_emb_prefill = full_time_emb.narrow(1, ctx_start, win_len)?;
-
-                    let hidden = model.forward_backbone_cached_with_time_emb(
-                        &s1_prefill,
-                        &s2_prefill,
-                        &t_emb_prefill,
-                        &mut cache,
-                    )?;
-                    let h_last_n = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
-
-                    if s_count > 1 {
-                        cache.repeat_batch(s_count)?;
-                        h_last_n
-                            .unsqueeze(1)?
-                            .repeat((1, s_count, 1, 1))?
-                            .reshape((b_total, 1, d_model))?
-                            .contiguous()?
-                    } else {
-                        h_last_n
-                    }
-                } else {
-                    // Single-token incremental decode step
-                    let s1_step = Tensor::from_vec(prev_s1.clone(), (b_total, 1), device)?;
-                    let s2_step = Tensor::from_vec(prev_s2.clone(), (b_total, 1), device)?;
-                    let t_emb_step = decode_time_emb.narrow(1, init_len + i - 1, 1)?;
-
-                    model.forward_backbone_cached_with_time_emb(
-                        &s1_step,
-                        &s2_step,
-                        &t_emb_step,
-                        &mut cache,
-                    )?
-                };
-
-                let h_last_2d = h_last.squeeze(1)?.contiguous()?;
-                let s1_logits = model.decode_s1(&h_last_2d)?;
-                let next_s1 = sample_batch(
-                    &s1_logits,
-                    params.temperature,
-                    params.top_k,
-                    params.top_p,
-                    &mut rng,
-                )?;
-
-                let s1_last = Tensor::from_vec(next_s1.clone(), (b_total, 1), device)?;
-                let s2_logits = model.decode_s2_cached(&h_last, &s1_last, &cache)?;
-                let next_s2 = sample_batch(
-                    &s2_logits,
-                    params.temperature,
-                    params.top_k,
-                    params.top_p,
-                    &mut rng,
-                )?;
-                (next_s1, next_s2)
-            };
-
-            for idx in 0..b_total {
-                all_s1[idx].push(next_s1[idx]);
-                all_s2[idx].push(next_s2[idx]);
-            }
-            prev_s1 = next_s1;
-            prev_s2 = next_s2;
-        }
-
-        let ctx_start = total_len.saturating_sub(params.max_context);
-        let dec_len = total_len - ctx_start;
-
-        let mut dec_s1_flat = Vec::with_capacity(b_total * dec_len);
-        let mut dec_s2_flat = Vec::with_capacity(b_total * dec_len);
-        for idx in 0..b_total {
-            dec_s1_flat.extend_from_slice(&all_s1[idx][ctx_start..total_len]);
-            dec_s2_flat.extend_from_slice(&all_s2[idx][ctx_start..total_len]);
-        }
-
-        (
-            Tensor::from_vec(dec_s1_flat, (b_total, dec_len), device)?,
-            Tensor::from_vec(dec_s2_flat, (b_total, dec_len), device)?,
-            dec_len,
-        )
     };
 
-    let decoded = tok.decode(&dec_s1, &dec_s2)?;
-    let tail = decoded
-        .narrow(1, dec_len - params.pred_len, params.pred_len)?
-        .contiguous()?;
+    let mut gen_s1_steps: Vec<Tensor> = Vec::with_capacity(params.pred_len);
+    let mut gen_s2_steps: Vec<Tensor> = Vec::with_capacity(params.pred_len);
+    let mut prev_s1_t: Option<Tensor> = None;
+    let mut prev_s2_t: Option<Tensor> = None;
+    let mut win_s1_t: Option<Tensor> = None;
+    let mut win_s2_t: Option<Tensor> = None;
+    let init_expanded = if params.exact_sliding_window {
+        Some((expand_batch_2d(&s1_init_t)?, expand_batch_2d(&s2_init_t)?))
+    } else {
+        None
+    };
+
+    let mut rng = if greedy_on_device {
+        None
+    } else {
+        Some(match params.seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::from_os_rng(),
+        })
+    };
+    let mut select_tokens = |logits: &Tensor| -> Result<Tensor> {
+        if greedy_on_device {
+            Ok(logits.argmax(D::Minus1)?.unsqueeze(1)?)
+        } else {
+            let chosen = sample_batch(
+                logits,
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                rng.as_mut().expect("rng initialized for stochastic mode"),
+            )?;
+            let b = chosen.len();
+            Ok(Tensor::from_vec(chosen, (b, 1), device)?)
+        }
+    };
+
+    for i in 0..params.pred_len {
+        let current_seq_len = init_len + i;
+        let (next_s1_t, next_s2_t) = if params.exact_sliding_window
+            && (current_seq_len > params.max_context || skip_kv_cache)
+        {
+            let win_len = current_seq_len.min(params.max_context);
+            let win_start = current_seq_len - win_len;
+
+            if i == 0 && skip_kv_cache {
+                let s1_in = s1_init_t.narrow(1, win_start, win_len)?;
+                let s2_in = s2_init_t.narrow(1, win_start, win_len)?;
+                let t_emb_win = full_time_emb.narrow(1, win_start, win_len)?;
+                let hidden_n = model.forward_backbone_with_time_emb(&s1_in, &s2_in, &t_emb_win)?;
+                let h_last_n = hidden_n.narrow(1, win_len - 1, 1)?.contiguous()?;
+                let hidden = expand_batch_3d(&hidden_n)?;
+                let h_last = expand_batch_3d(&h_last_n)?;
+
+                let s1_logits = model.decode_s1(&h_last.squeeze(1)?.contiguous()?)?;
+                let next_s1_t = select_tokens(&s1_logits)?;
+                let s2_logits = model.decode_s2_last(&hidden, &h_last, &next_s1_t)?;
+                let next_s2_t = select_tokens(&s2_logits)?;
+
+                if params.pred_len > 1 {
+                    win_s1_t = Some(expand_batch_2d(&s1_in)?);
+                    win_s2_t = Some(expand_batch_2d(&s2_in)?);
+                }
+                (next_s1_t, next_s2_t)
+            } else {
+                let (cur_w1, cur_w2) = match (win_s1_t.take(), win_s2_t.take()) {
+                    (Some(w1), Some(w2)) => {
+                        let p1 = prev_s1_t.as_ref().unwrap();
+                        let p2 = prev_s2_t.as_ref().unwrap();
+                        let next_w1 = if w1.dim(1)? == params.max_context {
+                            Tensor::cat(&[&w1.narrow(1, 1, params.max_context - 1)?, p1], 1)?
+                        } else {
+                            Tensor::cat(&[&w1, p1], 1)?
+                        };
+                        let next_w2 = if w2.dim(1)? == params.max_context {
+                            Tensor::cat(&[&w2.narrow(1, 1, params.max_context - 1)?, p2], 1)?
+                        } else {
+                            Tensor::cat(&[&w2, p2], 1)?
+                        };
+                        (next_w1, next_w2)
+                    }
+                    _ => {
+                        let (init_s1_b, init_s2_b) =
+                            init_expanded.as_ref().expect("init_expanded built");
+                        let mut p1 = Vec::with_capacity(1 + gen_s1_steps.len());
+                        p1.push(init_s1_b);
+                        p1.extend(gen_s1_steps.iter());
+                        let w1 = Tensor::cat(&p1, 1)?
+                            .narrow(1, win_start, win_len)?
+                            .contiguous()?;
+
+                        let mut p2 = Vec::with_capacity(1 + gen_s2_steps.len());
+                        p2.push(init_s2_b);
+                        p2.extend(gen_s2_steps.iter());
+                        let w2 = Tensor::cat(&p2, 1)?
+                            .narrow(1, win_start, win_len)?
+                            .contiguous()?;
+                        (w1, w2)
+                    }
+                };
+                let t_emb_win = decode_time_emb.narrow(1, win_start, win_len)?;
+                let hidden = model.forward_backbone_with_time_emb(&cur_w1, &cur_w2, &t_emb_win)?;
+                let h_last = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
+                let s1_logits = model.decode_s1(&h_last.squeeze(1)?.contiguous()?)?;
+                let next_s1_t = select_tokens(&s1_logits)?;
+                let s2_logits = model.decode_s2_last(&hidden, &h_last, &next_s1_t)?;
+                let next_s2_t = select_tokens(&s2_logits)?;
+
+                win_s1_t = Some(cur_w1);
+                win_s2_t = Some(cur_w2);
+                (next_s1_t, next_s2_t)
+            }
+        } else {
+            let h_last = if i == 0 {
+                // Prefill shared history once per series (N, win_len), then expand KV cache across S samples
+                let ctx_start = init_len.saturating_sub(params.max_context);
+                let win_len = init_len - ctx_start;
+                let s1_prefill = s1_init_t.narrow(1, ctx_start, win_len)?;
+                let s2_prefill = s2_init_t.narrow(1, ctx_start, win_len)?;
+                let t_emb_prefill = full_time_emb.narrow(1, ctx_start, win_len)?;
+
+                let hidden = model.forward_backbone_cached_with_time_emb(
+                    &s1_prefill,
+                    &s2_prefill,
+                    &t_emb_prefill,
+                    &mut cache,
+                )?;
+                let h_last_n = hidden.narrow(1, win_len - 1, 1)?.contiguous()?;
+
+                if effective_s_count > 1 {
+                    cache.repeat_batch(effective_s_count)?;
+                    expand_batch_3d(&h_last_n)?
+                } else {
+                    h_last_n
+                }
+            } else {
+                // Single-token incremental decode step
+                let s1_step = prev_s1_t.as_ref().unwrap();
+                let s2_step = prev_s2_t.as_ref().unwrap();
+                let t_emb_step = decode_time_emb.narrow(1, init_len + i - 1, 1)?;
+                model.forward_backbone_cached_with_time_emb(
+                    s1_step,
+                    s2_step,
+                    &t_emb_step,
+                    &mut cache,
+                )?
+            };
+
+            let h_last_2d = h_last.squeeze(1)?.contiguous()?;
+            let s1_logits = model.decode_s1(&h_last_2d)?;
+            let next_s1_t = select_tokens(&s1_logits)?;
+
+            let s2_logits = model.decode_s2_cached(&h_last, &next_s1_t, &cache)?;
+            let next_s2_t = select_tokens(&s2_logits)?;
+            (next_s1_t, next_s2_t)
+        };
+
+        prev_s1_t = Some(next_s1_t.clone());
+        prev_s2_t = Some(next_s2_t.clone());
+        gen_s1_steps.push(next_s1_t);
+        gen_s2_steps.push(next_s2_t);
+    }
+
+    let ctx_start = total_len.saturating_sub(params.max_context);
+    let dec_len = total_len - ctx_start;
+    let prefix_len = dec_len - params.pred_len;
+    let tail_s1 = Tensor::cat(&gen_s1_steps, 1)?.contiguous()?;
+    let tail_s2 = Tensor::cat(&gen_s2_steps, 1)?.contiguous()?;
+    let prefix_tensors = if prefix_len > 0 {
+        Some((
+            s1_init_t.narrow(1, ctx_start, prefix_len)?.contiguous()?,
+            s2_init_t.narrow(1, ctx_start, prefix_len)?.contiguous()?,
+        ))
+    } else {
+        None
+    };
+    let prefix_ref = prefix_tensors.as_ref().map(|(p1, p2)| (p1, p2));
+    let tail =
+        tok.decode_tail_with_shared_prefix(prefix_ref, &tail_s1, &tail_s2, effective_s_count)?;
     let tail_rows = tail.to_vec3::<f32>()?;
 
     let mut forecasts = Vec::with_capacity(n_series);
     for n in 0..n_series {
-        let mut samples = Vec::with_capacity(s_count);
-        let mut mean_acc = vec![[0.0f64; 6]; params.pred_len];
-
-        for s in 0..s_count {
-            let traj_norm = &tail_rows[n * s_count + s];
+        if greedy_on_device {
+            let traj_norm = &tail_rows[n];
             let mut traj = Vec::with_capacity(params.pred_len);
             for (step, row) in traj_norm.iter().enumerate() {
                 let mut candle = [0.0f32; 6];
@@ -780,19 +633,42 @@ pub fn predict_batch_detailed(
                         "non-finite decoded output in series {n} step {step} col {c}"
                     );
                     candle[c] = val;
-                    mean_acc[step][c] += val as f64;
                 }
                 traj.push(candle);
             }
-            samples.push(traj);
-        }
+            let mean = traj.clone();
+            let samples = vec![traj; s_count];
+            forecasts.push(SeriesForecast { mean, samples });
+        } else {
+            let mut samples = Vec::with_capacity(s_count);
+            let mut mean_acc = vec![[0.0f64; 6]; params.pred_len];
 
-        let mut mean = Vec::with_capacity(params.pred_len);
-        for acc in mean_acc {
-            mean.push(acc.map(|v| (v / s_count as f64) as f32));
-        }
+            for s in 0..s_count {
+                let traj_norm = &tail_rows[n * s_count + s];
+                let mut traj = Vec::with_capacity(params.pred_len);
+                for (step, row) in traj_norm.iter().enumerate() {
+                    let mut candle = [0.0f32; 6];
+                    for c in 0..6 {
+                        let val = row[c] * (stds[n][c] + 1e-5) + means[n][c];
+                        ensure!(
+                            val.is_finite(),
+                            "non-finite decoded output in series {n} step {step} col {c}"
+                        );
+                        candle[c] = val;
+                        mean_acc[step][c] += val as f64;
+                    }
+                    traj.push(candle);
+                }
+                samples.push(traj);
+            }
 
-        forecasts.push(SeriesForecast { mean, samples });
+            let mut mean = Vec::with_capacity(params.pred_len);
+            for acc in mean_acc {
+                mean.push(acc.map(|v| (v / s_count as f64) as f32));
+            }
+
+            forecasts.push(SeriesForecast { mean, samples });
+        }
     }
 
     Ok(forecasts)

@@ -131,6 +131,10 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     cuda_device: usize,
 
+    /// CPU worker threads for Rayon/Candle (defaults to min(4, available cores) unless RAYON_NUM_THREADS is set)
+    #[arg(long)]
+    threads: Option<usize>,
+
     #[arg(long, value_enum)]
     dtype: Option<Precision>,
 
@@ -1050,9 +1054,42 @@ fn serve_jsonl<R: BufRead, W: Write>(
     Ok(())
 }
 
+const DEFAULT_MAX_CPU_THREADS: usize = 4;
+
+fn resolve_cpu_threads(
+    cli_threads: Option<usize>,
+    env_rayon: Option<&str>,
+    available_cores: usize,
+) -> Option<usize> {
+    if let Some(n) = cli_threads {
+        return Some(n);
+    }
+    if env_rayon.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    Some(available_cores.clamp(1, DEFAULT_MAX_CPU_THREADS))
+}
+
+fn configure_cpu_threads(cli_threads: Option<usize>) {
+    let env_rayon = std::env::var("RAYON_NUM_THREADS").ok();
+    let available_cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    if let Some(n) = resolve_cpu_threads(cli_threads, env_rayon.as_deref(), available_cores) {
+        // SAFETY: called once at startup in main() before any worker threads or Rayon pool are initialized.
+        unsafe {
+            std::env::set_var("RAYON_NUM_THREADS", n.to_string());
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     ensure!(cli.batch_size >= 1, "--batch-size must be >= 1");
+    if let Some(t) = cli.threads {
+        ensure!(t >= 1, "--threads must be >= 1");
+    }
+    configure_cpu_threads(cli.threads);
     for &q in &cli.quantiles {
         ensure!(
             q.is_finite() && (0.0..=1.0).contains(&q),
@@ -1090,10 +1127,20 @@ fn main() -> Result<()> {
     if let Some(ref hint) = resolved.hint {
         eprintln!("Note: {hint}");
     }
-    eprintln!(
-        "Device: {:?} | Backbone dtype: {:?} | max_context: {}",
-        device, model_dtype, resolved.effective_max_context
-    );
+    if device.is_cpu() {
+        eprintln!(
+            "Device: {:?} | Threads: {} | Backbone dtype: {:?} | max_context: {}",
+            device,
+            candle_core::utils::get_num_threads(),
+            model_dtype,
+            resolved.effective_max_context
+        );
+    } else {
+        eprintln!(
+            "Device: {:?} | Backbone dtype: {:?} | max_context: {}",
+            device, model_dtype, resolved.effective_max_context
+        );
+    }
 
     let resolved_model_uri = resolved.pinned_uri.as_ref().map(ToString::to_string);
 
@@ -1551,5 +1598,30 @@ mod tests {
         assert_eq!(effective_lookback(200, 512, 24, true)?, 200);
         assert!(effective_lookback(512, 24, 24, true).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn resolve_cpu_threads_respects_cli_env_and_cap() {
+        // Explicit CLI flag overrides RAYON_NUM_THREADS and cap
+        assert_eq!(resolve_cpu_threads(Some(8), Some("2"), 32), Some(8));
+        assert_eq!(resolve_cpu_threads(Some(1), None, 32), Some(1));
+
+        // Existing non-empty RAYON_NUM_THREADS is preserved when CLI flag is absent
+        assert_eq!(resolve_cpu_threads(None, Some("2"), 32), None);
+        assert_eq!(resolve_cpu_threads(None, Some("16"), 32), None);
+
+        // Empty/whitespace RAYON_NUM_THREADS falls back to default cap
+        assert_eq!(resolve_cpu_threads(None, Some(""), 32), Some(4));
+        assert_eq!(resolve_cpu_threads(None, Some("  "), 2), Some(2));
+
+        // Default caps at 4 for large hosts and preserves smaller counts
+        assert_eq!(resolve_cpu_threads(None, None, 32), Some(4));
+        assert_eq!(resolve_cpu_threads(None, None, 16), Some(4));
+        assert_eq!(resolve_cpu_threads(None, None, 4), Some(4));
+        assert_eq!(resolve_cpu_threads(None, None, 2), Some(2));
+        assert_eq!(resolve_cpu_threads(None, None, 1), Some(1));
+
+        // Zero cores clamps safely to 1
+        assert_eq!(resolve_cpu_threads(None, None, 0), Some(1));
     }
 }

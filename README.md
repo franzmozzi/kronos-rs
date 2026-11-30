@@ -242,6 +242,7 @@ Example response (includes `"model"` with the pinned Model URI when resolved via
 | `--exact-sliding-window` | `false` | Recompute exact window beyond `max_context` (matches PyTorch) |
 | `--device <MODE>` | `auto` | `auto`, `cpu`, `cuda`, or `metal` |
 | `--cuda-device <ID>` | `0` | CUDA device ordinal |
+| `--threads <N>` | `min(4, cores)` | CPU worker threads for Rayon/Candle (overrides `RAYON_NUM_THREADS`; unset defaults to `min(4, cores)`) |
 | `--dtype <DTYPE>` | `f32` *(or URI quant)* | Backbone precision: `f32`, `bf16`, or `f16` |
 | `--serve-jsonl` | `false` | Optional persistent JSONL worker reading `stdin` and writing `stdout` |
 | `--model <URI>` | — | Canonical Model URI (e.g. `model:neoquasar/timeseries/core-finance-open@local`) |

@@ -588,3 +588,218 @@ fn predict_batch_with_multiple_samples_and_quantiles() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tokenizer_decode_tail_with_shared_prefix_matches_full_decode() -> anyhow::Result<()> {
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let device = test_device();
+    let (tok_cfg, _) = load_configs()?;
+    let vb_tok = unsafe {
+        VarBuilder::from_mmaped_safetensors(
+            &["models/tokenizer/model.safetensors"],
+            DType::F32,
+            &device,
+        )?
+    };
+    let tok = KronosTokenizer::load(&tok_cfg, vb_tok)?;
+
+    let make_ids = |rows: usize, cols: usize, seed_offset: u32| -> anyhow::Result<Tensor> {
+        let data: Vec<u32> = (0..(rows * cols))
+            .map(|i| (i as u32 * 37 + seed_offset) % 1024)
+            .collect();
+        Ok(Tensor::from_vec(data, (rows, cols), &device)?)
+    };
+
+    for (n_series, s_count, prefix_len, tail_len) in [
+        (2usize, 4usize, 20usize, 8usize),
+        (1, 1, 20, 8),
+        (2, 3, 0, 8),
+        (1, 2, 500, 24),
+    ] {
+        let b_total = n_series * s_count;
+        let tail_s1 = make_ids(b_total, tail_len, 11)?;
+        let tail_s2 = make_ids(b_total, tail_len, 73)?;
+
+        let (expected, got) = if prefix_len == 0 {
+            let exp = tok.decode(&tail_s1, &tail_s2)?;
+            let g = tok.decode_tail_with_shared_prefix(None, &tail_s1, &tail_s2, s_count)?;
+            (exp, g)
+        } else {
+            let prefix_s1 = make_ids(n_series, prefix_len, 3)?;
+            let prefix_s2 = make_ids(n_series, prefix_len, 19)?;
+            let prefix_s1_exp = if s_count == 1 {
+                prefix_s1.clone()
+            } else {
+                prefix_s1
+                    .unsqueeze(1)?
+                    .repeat((1, s_count, 1))?
+                    .reshape((b_total, prefix_len))?
+                    .contiguous()?
+            };
+            let prefix_s2_exp = if s_count == 1 {
+                prefix_s2.clone()
+            } else {
+                prefix_s2
+                    .unsqueeze(1)?
+                    .repeat((1, s_count, 1))?
+                    .reshape((b_total, prefix_len))?
+                    .contiguous()?
+            };
+            let full_s1 = Tensor::cat(&[&prefix_s1_exp, &tail_s1], 1)?;
+            let full_s2 = Tensor::cat(&[&prefix_s2_exp, &tail_s2], 1)?;
+            let exp = tok
+                .decode(&full_s1, &full_s2)?
+                .narrow(1, prefix_len, tail_len)?
+                .contiguous()?;
+            let g = tok.decode_tail_with_shared_prefix(
+                Some((&prefix_s1, &prefix_s2)),
+                &tail_s1,
+                &tail_s2,
+                s_count,
+            )?;
+            (exp, g)
+        };
+
+        let diff = max_abs_diff(&expected, &got)?;
+        assert!(
+            diff < 1e-4,
+            "shared-prefix decode mismatch for n={n_series}, s={s_count}, prefix={prefix_len}, tail={tail_len}: diff={diff}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn predict_greedy_multiple_samples_matches_single_sample() -> anyhow::Result<()> {
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let device = test_device();
+    let (tok, base) = load_models(DType::F32, &device)?;
+
+    let init_len = 16usize;
+    let pred_len = 4usize;
+    let (x0, s0) = make_synthetic_series(init_len);
+    let (_, all_stamps) = make_synthetic_series(init_len + pred_len);
+    let y_stamps = all_stamps[init_len..].to_vec();
+
+    let params_s1 = PredictParams {
+        pred_len,
+        max_context: 64,
+        clip: 5.0,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        sample_count: 1,
+        seed: Some(0),
+        exact_sliding_window: false,
+    };
+    let params_s4 = PredictParams {
+        sample_count: 4,
+        ..params_s1
+    };
+
+    let fc1 = predict_batch_detailed(
+        &tok,
+        &base,
+        &[SeriesInput {
+            x_raw: &x0,
+            x_stamps: &s0,
+            y_stamps: &y_stamps,
+        }],
+        &params_s1,
+        &device,
+    )?
+    .pop()
+    .unwrap();
+    let fc4 = predict_batch_detailed(
+        &tok,
+        &base,
+        &[SeriesInput {
+            x_raw: &x0,
+            x_stamps: &s0,
+            y_stamps: &y_stamps,
+        }],
+        &params_s4,
+        &device,
+    )?
+    .pop()
+    .unwrap();
+
+    assert_eq!(fc4.samples.len(), 4);
+    for traj in &fc4.samples {
+        assert_eq!(traj, &fc4.mean);
+    }
+    for (a, b) in fc1.mean.iter().zip(fc4.mean.iter()) {
+        for c in 0..6 {
+            let diff = (a[c] - b[c]).abs();
+            assert!(diff < 1e-5, "greedy s=1 vs s=4 diff={diff}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn predict_stochastic_exact_sliding_window_multisample() -> anyhow::Result<()> {
+    let _guard = MODEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let device = test_device();
+    let (tok, base) = load_models(DType::F32, &device)?;
+
+    let init_len = 16usize;
+    let pred_len = 4usize;
+    let (x0, s0) = make_synthetic_series(init_len);
+    let (_, all_stamps) = make_synthetic_series(init_len + pred_len);
+    let y_stamps = all_stamps[init_len..].to_vec();
+
+    let params = PredictParams {
+        pred_len,
+        max_context: 12,
+        clip: 5.0,
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.9,
+        sample_count: 3,
+        seed: Some(42),
+        exact_sliding_window: true,
+    };
+
+    let fc_a = predict_batch_detailed(
+        &tok,
+        &base,
+        &[SeriesInput {
+            x_raw: &x0,
+            x_stamps: &s0,
+            y_stamps: &y_stamps,
+        }],
+        &params,
+        &device,
+    )?
+    .pop()
+    .unwrap();
+    let fc_b = predict_batch_detailed(
+        &tok,
+        &base,
+        &[SeriesInput {
+            x_raw: &x0,
+            x_stamps: &s0,
+            y_stamps: &y_stamps,
+        }],
+        &params,
+        &device,
+    )?
+    .pop()
+    .unwrap();
+
+    assert_eq!(fc_a.samples.len(), 3);
+    assert_eq!(fc_a, fc_b);
+    assert!(
+        fc_a.samples
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|v| v.is_finite())
+    );
+    assert!(
+        fc_a.samples.windows(2).any(|w| w[0] != w[1]),
+        "expected stochastic samples to diverge"
+    );
+    Ok(())
+}
